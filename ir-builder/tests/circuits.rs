@@ -11,7 +11,7 @@ mod support;
 
 use std::path::PathBuf;
 
-use curvy_signet_builder::{calculate_witness, init_graph, Graph};
+use curvy_signet_builder::{calculate_witness_in, init_graph, Graph};
 use curvy_signet_ir_builder::{build_graph, BuildOptions};
 
 fn options(needs: Option<&str>) -> Option<BuildOptions> {
@@ -36,10 +36,12 @@ fn witnesses_match_circom() {
         let Some(options) = options(case.needs.as_deref()) else {
             continue;
         };
+        let options = options.field(case.field);
         let input = case.input.expect("a witness case names its input");
         let inputs =
             support::read_inputs(&support::fixtures().join("inputs").join(&input)).unwrap();
-        let witness: Vec<String> = calculate_witness(inputs, &graph(&case.circuit, &options))
+        let graph = graph(&case.circuit, &options);
+        let witness: Vec<String> = calculate_witness_in(&case.field, inputs, &graph)
             .unwrap_or_else(|error| panic!("{} on {input}: {error:?}", case.circuit))
             .iter()
             .map(ToString::to_string)
@@ -61,9 +63,10 @@ fn failures_happen_at_witness_time_where_circom_reads_outside_memory() {
         let input = case.input.expect("a failing case names its input");
         let inputs =
             support::read_inputs(&support::fixtures().join("inputs").join(&input)).unwrap();
-        let graph = graph(&case.circuit, &options(case.needs.as_deref()).unwrap());
+        let options = options(case.needs.as_deref()).unwrap().field(case.field);
+        let graph = graph(&case.circuit, &options);
         assert!(
-            calculate_witness(inputs, &graph).is_err(),
+            calculate_witness_in(&case.field, inputs, &graph).is_err(),
             "{} on {input} computed a witness",
             case.circuit
         );

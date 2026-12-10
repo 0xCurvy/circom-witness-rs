@@ -6,7 +6,6 @@ use circom_compiler::intermediate_representation::ir_interface::{
     ComputeBucket, Instruction, OperatorType, ValueType,
 };
 use curvy_signet_builder::graph::Operation;
-use curvy_signet_builder::M;
 use eyre::{bail, eyre, Result};
 use ruint::aliases::U256;
 use smallvec::{smallvec, SmallVec};
@@ -142,11 +141,13 @@ impl Executor<'_> {
                 self.graph.raw_op(Operation::Eq, a, zero)?
             }
             Op::Complement => {
-                // circom complements the 254-bit representation and reduces it. For a
-                // canonical value that is (2^254 - 1) - a, i.e. ((2^254 - 1) mod p) - a.
+                // circom complements the representation in the field's bit length
+                // (254 bits for bn128, 255 for bls12381) and reduces it. For a canonical
+                // value that is (2^bits - 1) - a, i.e. ((2^bits - 1) mod p) - a.
                 let a = first(next()?)?;
-                let mask = (U256::from(1) << 254) - U256::from(1);
-                let mask = self.graph.constant(mask % M);
+                let field = self.graph.field;
+                let mask = (U256::from(1) << field.bits) - U256::from(1);
+                let mask = self.graph.constant(mask % field.modulus);
                 self.graph.raw_op(Operation::Sub, mask, a)?
             }
             binary => {

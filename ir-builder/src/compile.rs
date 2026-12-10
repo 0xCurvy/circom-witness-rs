@@ -8,7 +8,7 @@ use circom_compiler::compiler_interface::{self, Circuit, Config};
 use circom_constraint_generation::{build_circuit, BuildConfig};
 use circom_program_structure::error_definition::Report;
 use circom_program_structure::utils::constants::UsefulConstants;
-use curvy_signet_builder::M;
+use curvy_signet_builder::Field;
 use eyre::{bail, eyre, Result};
 use ruint::aliases::U256;
 
@@ -19,14 +19,17 @@ pub const CIRCOM_VERSION: &str = "2.2.3";
 /// counts every subcomponent input write.
 const SANITY_CHECK_STYLE: usize = 2;
 
-/// Parses, type-checks and compiles the circuit the way `circom --O2` does, writing
-/// the R1CS of this compilation to `r1cs_path` when one is given.
+/// Parses, type-checks and compiles the circuit the way `circom --O2 --prime` does
+/// for `field`, writing the R1CS of this compilation to `r1cs_path` when one is given.
 pub(crate) fn compile(
     circuit: &Path,
     include_paths: &[PathBuf],
     r1cs_path: Option<&Path>,
+    field: &Field,
 ) -> Result<Circuit> {
-    let prime = UsefulConstants::new(&"bn128".to_string()).get_p().clone();
+    let prime = UsefulConstants::new(&field.prime.to_string())
+        .get_p()
+        .clone();
     let (mut program, warnings) = circom_parser::run_parser(
         circuit.to_string_lossy().into_owned(),
         CIRCOM_VERSION,
@@ -60,7 +63,7 @@ pub(crate) fn compile(
             flag_verbose: false,
             flag_old_heuristics: false,
             inspect_constraints: false,
-            prime: "bn128".to_owned(),
+            prime: field.prime.to_owned(),
         },
     )
     .map_err(|()| {
@@ -89,8 +92,9 @@ pub(crate) fn compile(
     .map_err(|()| eyre!("circom could not compile {}", circuit.display()))
 }
 
-/// A decimal entry of circom's constant table, reduced into the field.
-pub(crate) fn parse_field_constant(value: &str) -> Result<U256> {
+/// A decimal entry of circom's constant table, reduced into `field`.
+pub(crate) fn parse_field_constant(value: &str, field: &Field) -> Result<U256> {
+    let m = field.modulus;
     let (negative, digits) = match value.strip_prefix('-') {
         Some(digits) => (true, digits),
         None => (false, value),
@@ -98,9 +102,9 @@ pub(crate) fn parse_field_constant(value: &str) -> Result<U256> {
     let magnitude = digits
         .parse::<U256>()
         .map_err(|_| eyre!("invalid circom constant {value}"))?
-        % M;
+        % m;
     Ok(if negative && magnitude != U256::ZERO {
-        M - magnitude
+        m - magnitude
     } else {
         magnitude
     })
@@ -112,10 +116,24 @@ mod tests {
 
     #[test]
     fn constants_reduce_into_the_field() {
-        assert_eq!(parse_field_constant("5").unwrap(), U256::from(5));
-        assert_eq!(parse_field_constant("-1").unwrap(), M - U256::from(1));
-        assert_eq!(parse_field_constant("-0").unwrap(), U256::ZERO);
-        assert_eq!(parse_field_constant(&M.to_string()).unwrap(), U256::ZERO);
-        assert!(parse_field_constant("x").is_err());
+        for field in Field::ALL {
+            let m = field.modulus;
+            let parse = |value: &str| parse_field_constant(value, &field);
+            assert_eq!(parse("5").unwrap(), U256::from(5));
+            assert_eq!(parse("-1").unwrap(), m - U256::from(1));
+            assert_eq!(parse("-0").unwrap(), U256::ZERO);
+            assert_eq!(parse(&m.to_string()).unwrap(), U256::ZERO);
+            assert!(parse("x").is_err());
+        }
+        // Canonical over BLS12-381, reduced over BN254.
+        let between = Field::BN128.modulus + U256::from(1);
+        assert_eq!(
+            parse_field_constant(&between.to_string(), &Field::BLS12_381).unwrap(),
+            between
+        );
+        assert_eq!(
+            parse_field_constant(&between.to_string(), &Field::BN128).unwrap(),
+            U256::from(1)
+        );
     }
 }

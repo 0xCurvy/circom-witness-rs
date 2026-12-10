@@ -17,6 +17,51 @@ use crate::graph::Node;
 pub const M: U256 =
     uint!(21888242871839275222246405745257275088548364400416034343698204186575808495617_U256);
 
+/// The modulus of BLS12-381's scalar field.
+pub const M_BLS12_381: U256 =
+    uint!(52435875175126190479447740508185965837690552500527637822603658699938581184513_U256);
+
+/// A prime field circom compiles for, and that a graph is built and evaluated over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Field {
+    /// The name circom's `--prime` takes, and the one its code producer reports.
+    pub prime: &'static str,
+    /// The modulus p.
+    pub modulus: U256,
+    /// The bit length of p, `qbits` in circom's field code: what a left shift and `~`
+    /// keep, and the shift amounts that shift as written.
+    pub bits: usize,
+}
+
+impl Field {
+    /// BN254's scalar field, circom's default `bn128`.
+    pub const BN128: Self = Self {
+        prime: "bn128",
+        modulus: M,
+        bits: 254,
+    };
+    /// BLS12-381's scalar field, circom's `bls12381`.
+    pub const BLS12_381: Self = Self {
+        prime: "bls12381",
+        modulus: M_BLS12_381,
+        bits: 255,
+    };
+    /// Every field a graph can be built over.
+    pub const ALL: [Self; 2] = [Self::BN128, Self::BLS12_381];
+
+    /// The field circom calls `prime`, if graphs can be built over it.
+    pub fn from_prime(prime: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|field| field.prime == prime)
+    }
+}
+
+impl Default for Field {
+    /// circom's default, `bn128`.
+    fn default() -> Self {
+        Self::BN128
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct HashSignalInfo {
     pub hash: u64,
@@ -119,6 +164,15 @@ pub fn calculate_witness(
     input_list: HashMap<String, Vec<U256>>,
     graph: &Graph,
 ) -> eyre::Result<Vec<U256>> {
+    calculate_witness_in(&Field::BN128, input_list, graph)
+}
+
+/// `calculate_witness` for a graph built over `field`.
+pub fn calculate_witness_in(
+    field: &Field,
+    input_list: HashMap<String, Vec<U256>>,
+    graph: &Graph,
+) -> eyre::Result<Vec<U256>> {
     for (name, values) in &input_list {
         let hash = fnv1a(name);
         let entry = graph
@@ -143,7 +197,7 @@ pub fn calculate_witness(
     inputs_buffer[0] = U256::from(1);
     let input_mapping = get_input_mapping(&input_list.keys().cloned().collect(), graph);
     populate_inputs(&input_list, &input_mapping, &mut inputs_buffer);
-    graph::evaluate(&graph.nodes, &inputs_buffer, &graph.signals)
+    graph::evaluate_in(field, &graph.nodes, &inputs_buffer, &graph.signals)
 }
 
 #[cfg(test)]

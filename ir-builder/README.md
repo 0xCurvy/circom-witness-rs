@@ -17,6 +17,7 @@ cargo install --locked --path ir-builder                 # or install curvy-sign
 |---|---|
 | `-o, --output <file>` | The graph. Required. Replaced only by a complete graph; a failed build leaves no file. |
 | `-l, --include <dir>` | Include directory, as `circom -l`. Repeatable. |
+| `--prime <name>` | The field to compile for and build the graph over, as `circom --prime`: `bn128` (default) or `bls12381`. A reader of the graph must evaluate it in the same field (`signet export --field bls12-381` in rs-core). |
 | `--r1cs <file>` | Also write the R1CS of this compilation. |
 | `--expect-r1cs <file>` | Write the graph only if the compilation matches this R1CS: header, witness layout and constraints, in any order. Hints (`<--`) are not covered. |
 | `--timings` | Print the time each phase took. |

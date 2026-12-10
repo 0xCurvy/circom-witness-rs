@@ -5,6 +5,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use curvy_signet_builder::Field;
 use curvy_signet_ir_builder::files::{same_file, ScratchFile};
 use curvy_signet_ir_builder::{build_graph, BuildOptions};
 use eyre::{bail, Result, WrapErr};
@@ -14,6 +15,8 @@ usage: curvy-signet-ir-builder [options] <circuit.circom>
 
   -o, --output <graph.bin>        where to write the graph (required)
   -l, --include <dir>             search <dir> for includes, as circom -l (repeatable)
+      --prime <name>              the field to compile for, as circom --prime: bn128
+                                  (the default) or bls12381
       --r1cs <circuit.r1cs>       keep the R1CS of this compilation
       --expect-r1cs <key.r1cs>    write the graph only if this compilation describes
                                   the circuit in <key.r1cs>: the same header, witness
@@ -27,6 +30,7 @@ pub struct Args {
     pub circuit: PathBuf,
     pub output: PathBuf,
     pub include_paths: Vec<PathBuf>,
+    pub field: Field,
     pub r1cs: Option<PathBuf>,
     pub expected_r1cs: Option<PathBuf>,
     pub timings: bool,
@@ -46,6 +50,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     let mut circuit = None;
     let mut output = None;
     let mut include_paths = Vec::new();
+    let mut field = None;
     let mut r1cs = None;
     let mut expected_r1cs = None;
     let mut timings = false;
@@ -75,6 +80,15 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         match text.as_str() {
             "-o" | "--output" => single(&mut output, value()?)?,
             "-l" | "--include" => include_paths.push(value()?),
+            "--prime" => {
+                let prime = value()?;
+                let prime = prime.to_string_lossy();
+                let parsed = Field::from_prime(&prime)
+                    .ok_or_else(|| format!("unknown prime {prime}: expected bn128 or bls12381"))?;
+                if field.replace(parsed).is_some() {
+                    return Err(format!("{text} is given twice"));
+                }
+            }
             "--r1cs" => single(&mut r1cs, value()?)?,
             "--expect-r1cs" => single(&mut expected_r1cs, value()?)?,
             "--timings" => timings = true,
@@ -88,6 +102,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         circuit: circuit.ok_or("no circuit given")?,
         output: output.ok_or("no output given: pass -o <graph.bin>")?,
         include_paths,
+        field: field.unwrap_or_default(),
         r1cs,
         expected_r1cs,
         timings,
@@ -136,6 +151,7 @@ pub fn run(args: Args) -> Result<()> {
     };
 
     let mut options = BuildOptions::new();
+    options.field = args.field;
     options.include_paths = args.include_paths;
     options.r1cs_path = args.r1cs;
     options.expected_r1cs = args.expected_r1cs.clone();
@@ -194,6 +210,8 @@ mod tests {
             "--expect-r1cs",
             "k.r1cs",
             "--timings",
+            "--prime",
+            "bls12381",
         ]);
         assert_eq!(
             command,
@@ -201,6 +219,7 @@ mod tests {
                 circuit: "c.circom".into(),
                 output: "g.bin".into(),
                 include_paths: vec!["a".into(), "b".into()],
+                field: Field::BLS12_381,
                 r1cs: Some("c.r1cs".into()),
                 expected_r1cs: Some("k.r1cs".into()),
                 timings: true,
@@ -235,6 +254,16 @@ mod tests {
             "given twice",
         );
         refused(&["c.circom", "d.circom", "-o", "g"], "only one circuit");
+        refused(
+            &["c.circom", "-o", "g", "--prime", "goldilocks"],
+            "unknown prime goldilocks",
+        );
+        refused(
+            &[
+                "c.circom", "-o", "g", "--prime", "bn128", "--prime", "bn128",
+            ],
+            "--prime is given twice",
+        );
         refused(&["c.circom", "-o"], "-o needs a value");
     }
 
@@ -244,6 +273,7 @@ mod tests {
             panic!("did not parse");
         };
         assert_eq!(args.circuit, PathBuf::from("-odd.circom"));
+        assert_eq!(args.field, Field::BN128);
     }
 
     #[test]

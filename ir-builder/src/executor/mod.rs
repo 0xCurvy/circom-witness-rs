@@ -18,6 +18,7 @@ use circom_code_producers::c_elements::CProducer;
 use circom_compiler::circuit_design::function::FunctionCodeInfo;
 use circom_compiler::compiler_interface::Circuit;
 use curvy_signet_builder::graph::Node;
+use curvy_signet_builder::Field;
 use eyre::{bail, eyre, Result, WrapErr};
 use smallvec::SmallVec;
 
@@ -106,17 +107,17 @@ struct Executor<'a> {
 impl<'a> Executor<'a> {
     fn new(circuit: &'a Circuit) -> Result<Self> {
         let producer = &circuit.c_producer;
-        if producer.prime_str != "bn128" {
+        let Some(field) = Field::from_prime(&producer.prime_str) else {
             bail!(
-                "only the bn128 field is supported, not {}",
+                "graphs are built over bn128 or bls12381, not {}",
                 producer.prime_str
             );
-        }
-        let mut graph = NodeBuilder::new();
+        };
+        let mut graph = NodeBuilder::new(field);
         let field_constants = producer
             .get_field_constant_list()
             .iter()
-            .map(|value| parse_field_constant(value).map(|value| graph.constant(value)))
+            .map(|value| parse_field_constant(value, &field).map(|value| graph.constant(value)))
             .collect::<Result<_>>()?;
         let functions = circuit
             .functions

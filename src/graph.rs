@@ -1,8 +1,9 @@
 use std::{cmp::Ordering, collections::HashMap, ops::Shr};
 
-use crate::M;
+use crate::Field;
 use ark_bn254::Fr;
-use ark_ff::Zero;
+use ark_ff::fields::{Fp256, MontBackend, MontConfig};
+use ark_ff::{PrimeField, Zero};
 use eyre::bail;
 use num_bigint::BigUint;
 use ruint::aliases::U256;
@@ -29,6 +30,45 @@ where
     let a = A::deserialize_with_mode(s.as_slice(), Compress::Yes, Validate::Yes);
     a.map_err(serde::de::Error::custom)
 }
+
+pub use bls12_381::FrBls12381Config;
+
+// The derive's output tests a `feature = "asm"` this crate does not declare.
+#[allow(unexpected_cfgs)]
+mod bls12_381 {
+    use ark_ff::fields::MontConfig;
+
+    /// BLS12-381's scalar field, for the passes and the evaluator. Declared here
+    /// rather than taken from `ark-bls12-381`, which would add crates to the builder's
+    /// lockfile; the parameters are that crate's, and a test pins the modulus to
+    /// [`Field::BLS12_381`](crate::Field::BLS12_381).
+    #[derive(MontConfig)]
+    #[modulus = "52435875175126190479447740508185965837690552500527637822603658699938581184513"]
+    #[generator = "7"]
+    #[small_subgroup_base = "3"]
+    #[small_subgroup_power = "1"]
+    pub struct FrBls12381Config;
+}
+
+/// An element of BLS12-381's scalar field.
+pub type FrBls12381 = Fp256<MontBackend<FrBls12381Config, 4>>;
+
+/// The Montgomery configuration of a field graphs are evaluated in, and the [`Field`]
+/// it is.
+pub trait FieldConfig: MontConfig<4> {
+    const FIELD: Field;
+}
+
+impl FieldConfig for ark_bn254::FrConfig {
+    const FIELD: Field = Field::BN128;
+}
+
+impl FieldConfig for FrBls12381Config {
+    const FIELD: Field = Field::BLS12_381;
+}
+
+/// An element of the field `P` configures.
+pub type Element<P> = Fp256<MontBackend<P, 4>>;
 
 /// A graph operation. postcard encodes a variant by its declaration index, so this
 /// order is the graph encoding: variants stay, in place, even where nothing here
@@ -70,67 +110,82 @@ pub enum Node {
     Op(Operation, usize, usize),
 }
 
-fn cmp_balanced(a: U256, b: U256) -> Ordering {
-    match (a > M.shr(1), b > M.shr(1)) {
+/// circom's comparison of canonical elements, which reads one above `modulus / 2` as
+/// negative.
+fn cmp_balanced(modulus: U256, a: U256, b: U256) -> Ordering {
+    match (a > modulus.shr(1), b > modulus.shr(1)) {
         (false, true) => Ordering::Greater,
         (true, false) => Ordering::Less,
         (false, false) => a.cmp(&b),
         (true, true) => {
             // both negative: compare reversed
-            let ma = M - a;
-            let mb = M - b;
+            let ma = modulus - a;
+            let mb = modulus - b;
             mb.cmp(&ma)
         }
     }
 }
 
 impl Operation {
+    /// `eval_in` over BN254's scalar field.
     pub fn eval(&self, a: U256, b: U256) -> U256 {
-        let a = a % M;
-        let b = b % M;
+        self.eval_in(&Field::BN128, a, b)
+    }
+
+    /// The operation on canonical elements of `field`, as circom's runtime computes it.
+    pub fn eval_in(&self, field: &Field, a: U256, b: U256) -> U256 {
+        let m = field.modulus;
+        let a = a % m;
+        let b = b % m;
         use Operation::*;
         match self {
-            Add => a.add_mod(b, M),
-            Sub => a.add_mod(M - b, M),
-            Mul => a.mul_mod(b, M),
+            Add => a.add_mod(b, m),
+            Sub => a.add_mod(m - b, m),
+            Mul => a.mul_mod(b, m),
             Eq => U256::from(a == b),
             Neq => U256::from(a != b),
-            Lt => U256::from(cmp_balanced(a, b).is_lt()),
-            Gt => U256::from(cmp_balanced(a, b).is_gt()),
-            Leq => U256::from(cmp_balanced(a, b).is_le()),
-            Geq => U256::from(cmp_balanced(a, b).is_ge()),
+            Lt => U256::from(cmp_balanced(m, a, b).is_lt()),
+            Gt => U256::from(cmp_balanced(m, a, b).is_gt()),
+            Leq => U256::from(cmp_balanced(m, a, b).is_le()),
+            Geq => U256::from(cmp_balanced(m, a, b).is_ge()),
             Lor => U256::from(a != U256::ZERO || b != U256::ZERO),
-            Shl => compute_shl(a, b),
-            Shr => compute_shr(a, b),
-            Band => a.bitand(b) % M,
-            Bor => a.bitor(b) % M,
-            Bxor => a.bitxor(b) % M,
+            Shl => compute_shl(field, a, b),
+            Shr => compute_shr(field, a, b),
+            Band => a.bitand(b) % m,
+            Bor => a.bitor(b) % m,
+            Bxor => a.bitxor(b) % m,
             Land => U256::from(a != U256::ZERO && b != U256::ZERO),
-            Neg => (M - a) % M,
-            Inv => a.inv_mod(M).unwrap(),
-            Div => a.mul_mod(b.inv_mod(M).unwrap(), M),
+            Neg => (m - a) % m,
+            Inv => a.inv_mod(m).unwrap(),
+            Div => a.mul_mod(b.inv_mod(m).unwrap(), m),
             Mod => a.reduce_mod(b),
-            Pow => a.pow_mod(b, M),
+            Pow => a.pow_mod(b, m),
             IDiv => a / b,
             _ => unimplemented!("operator {:?} not implemented", self),
         }
     }
 
-    /// `eval`, or `None` where evaluation fails: a zero divisor, the inverse of zero,
-    /// or a shift amount outside `0..256`.
+    /// `checked_eval_in` over BN254's scalar field.
     pub fn checked_eval(&self, a: U256, b: U256) -> Option<U256> {
+        self.checked_eval_in(&Field::BN128, a, b)
+    }
+
+    /// `eval_in`, or `None` where evaluation fails: a zero divisor, the inverse of
+    /// zero, or a shift amount outside `0..256`.
+    pub fn checked_eval_in(&self, field: &Field, a: U256, b: U256) -> Option<U256> {
         use Operation::*;
+        let m = field.modulus;
         let zero_operand = match self {
-            Div | IDiv | Mod => b % M == U256::ZERO,
-            Inv => a % M == U256::ZERO,
+            Div | IDiv | Mod => b % m == U256::ZERO,
+            Inv => a % m == U256::ZERO,
             _ => false,
         };
-        let shift_out_of_range = matches!(self, Shl | Shr) && b % M >= uint!(256);
-        (!zero_operand && !shift_out_of_range).then(|| self.eval(a, b))
+        let shift_out_of_range = matches!(self, Shl | Shr) && b % m >= uint!(256);
+        (!zero_operand && !shift_out_of_range).then(|| self.eval_in(field, a, b))
     }
 
     /// Why `eval_fr` cannot evaluate this operation on `a` and `b`, if it cannot.
-    fn failure(&self, a: Fr, b: Fr) -> Option<&'static str> {
+    fn failure<P: FieldConfig>(&self, a: Element<P>, b: Element<P>) -> Option<&'static str> {
         use Operation::*;
         match self {
             Div | IDiv | Mod if b.is_zero() => Some("division or modulus by zero"),
@@ -142,7 +197,8 @@ impl Operation {
         }
     }
 
-    pub fn eval_fr(&self, a: Fr, b: Fr) -> Fr {
+    /// The operation on elements of the field `P` configures; [`Fr`] for BN254.
+    pub fn eval_fr<P: FieldConfig>(&self, a: Element<P>, b: Element<P>) -> Element<P> {
         use Operation::*;
         match self {
             Add => a + b,
@@ -154,31 +210,32 @@ impl Operation {
             IDiv => {
                 let a: BigUint = a.into();
                 let b: BigUint = b.into();
-                Fr::from(a / b)
+                Element::<P>::from(a / b)
             }
             Mod => {
                 let a: BigUint = a.into();
                 let b: BigUint = b.into();
-                Fr::from(a % b)
+                Element::<P>::from(a % b)
             }
             // Evaluate non-field operations in Circom's canonical integer
             // representation, then return to the scalar field.
-            _ => Fr::new(self.eval(a.into(), b.into()).into()),
+            _ => Element::<P>::new(self.eval_in(&P::FIELD, a.into(), b.into()).into()),
         }
     }
 }
 
-fn compute_shl(a: U256, b: U256) -> U256 {
+/// circom's `a << b` for an amount below 256: the low `field.bits` bits, reduced.
+fn compute_shl(field: &Field, a: U256, b: U256) -> U256 {
     assert!(b < uint!(256));
     let s = b.as_limbs()[0] as usize;
-    let mask = (U256::ONE << 254) - U256::ONE;
-    ((a << s) & mask) % M
+    let mask = (U256::ONE << field.bits) - U256::ONE;
+    ((a << s) & mask) % field.modulus
 }
 
-fn compute_shr(a: U256, b: U256) -> U256 {
+fn compute_shr(field: &Field, a: U256, b: U256) -> U256 {
     assert!(b < uint!(256));
     let s = b.as_limbs()[0] as usize;
-    (a >> s) % M
+    (a >> s) % field.modulus
 }
 
 /// All references must be backwards.
@@ -191,26 +248,79 @@ fn assert_valid(nodes: &[Node]) {
     }
 }
 
+/// `optimize_in` for a graph over BN254's scalar field.
 pub fn optimize(nodes: &mut Vec<Node>, outputs: &mut [usize]) {
-    tree_shake(nodes, outputs);
-    propagate(nodes);
-    value_numbering(nodes, outputs);
-    constants(nodes);
-    tree_shake(nodes, outputs);
-    montgomery_form(nodes);
+    optimize_with::<ark_bn254::FrConfig>(nodes, outputs);
 }
 
+/// Optimizes a graph built over `field`.
+pub fn optimize_in(field: &Field, nodes: &mut Vec<Node>, outputs: &mut [usize]) {
+    if *field == Field::BLS12_381 {
+        optimize_with::<FrBls12381Config>(nodes, outputs);
+    } else {
+        assert_eq!(
+            *field,
+            Field::BN128,
+            "no arithmetic for the field {}",
+            field.prime
+        );
+        optimize_with::<ark_bn254::FrConfig>(nodes, outputs);
+    }
+}
+
+fn optimize_with<P: FieldConfig>(nodes: &mut Vec<Node>, outputs: &mut [usize]) {
+    tree_shake(nodes, outputs);
+    propagate_in(&P::FIELD, nodes);
+    value_numbering_with::<P>(nodes, outputs);
+    constants_with::<P>(nodes);
+    tree_shake(nodes, outputs);
+    // A `MontConstant` holds a BN254 element. Over another field the constants stay
+    // canonical integers, which a reader takes the same way.
+    if P::FIELD == Field::BN128 {
+        montgomery_form(nodes);
+    }
+}
+
+/// `evaluate_in` for a graph over BN254's scalar field.
 pub fn evaluate(nodes: &[Node], inputs: &[U256], outputs: &[usize]) -> eyre::Result<Vec<U256>> {
+    evaluate_with::<ark_bn254::FrConfig>(nodes, inputs, outputs)
+}
+
+/// The values of `outputs` for `inputs`, in a graph built over `field`.
+pub fn evaluate_in(
+    field: &Field,
+    nodes: &[Node],
+    inputs: &[U256],
+    outputs: &[usize],
+) -> eyre::Result<Vec<U256>> {
+    if *field == Field::BLS12_381 {
+        evaluate_with::<FrBls12381Config>(nodes, inputs, outputs)
+    } else {
+        eyre::ensure!(
+            *field == Field::BN128,
+            "no arithmetic for the field {}",
+            field.prime
+        );
+        evaluate_with::<ark_bn254::FrConfig>(nodes, inputs, outputs)
+    }
+}
+
+fn evaluate_with<P: FieldConfig>(
+    nodes: &[Node],
+    inputs: &[U256],
+    outputs: &[usize],
+) -> eyre::Result<Vec<U256>> {
     assert_valid(nodes);
 
     // Evaluate the graph.
-    let mut values = Vec::with_capacity(nodes.len());
+    let mut values: Vec<Element<P>> = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter().enumerate() {
         let value = match node {
-            Node::Constant(c) => Fr::new(c.into()),
-            Node::MontConstant(c) => *c,
+            Node::Constant(c) => Element::<P>::new(c.into()),
+            // The canonical integer, as a reader of the encoding takes it.
+            Node::MontConstant(c) => Element::<P>::new(c.into_bigint()),
             Node::Input(i) => match inputs.get(*i) {
-                Some(input) => Fr::new(input.into()),
+                Some(input) => Element::<P>::new(input.into()),
                 None => {
                     return Err(eyre::eyre!(
                         "input signal {i} is outside the {}-entry input buffer",
@@ -238,8 +348,13 @@ pub fn evaluate(nodes: &[Node], inputs: &[U256], outputs: &[usize]) -> eyre::Res
     Ok(out)
 }
 
-/// Constant propagation
+/// Constant propagation over BN254's scalar field.
 pub fn propagate(nodes: &mut [Node]) {
+    propagate_in(&Field::BN128, nodes);
+}
+
+/// Constant propagation over `field`.
+pub fn propagate_in(field: &Field, nodes: &mut [Node]) {
     assert_valid(nodes);
     let mut constants = 0_usize;
     for i in 0..nodes.len() {
@@ -247,7 +362,7 @@ pub fn propagate(nodes: &mut [Node]) {
             if let (Node::Constant(va), Node::Constant(vb)) = (nodes[a].clone(), nodes[b].clone()) {
                 // An operation that cannot be evaluated stays in the graph, so witness
                 // generation fails on it as the circuit would.
-                if let Some(value) = op.checked_eval(va, vb) {
+                if let Some(value) = op.checked_eval_in(field, va, vb) {
                     nodes[i] = Node::Constant(value);
                     constants += 1;
                 }
@@ -352,17 +467,17 @@ impl std::hash::Hasher for LimbHasher {
 type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<LimbHasher>>;
 
 /// Randomly evaluate the graph
-fn random_eval(nodes: &[Node]) -> Vec<Fr> {
+fn random_eval<P: FieldConfig>(nodes: &[Node]) -> Vec<Element<P>> {
     use ark_ff::UniformRand;
     let mut rng = rand::thread_rng();
-    let mut values: Vec<Fr> = Vec::with_capacity(nodes.len());
-    let mut inputs: FastMap<usize, Fr> = FastMap::default();
-    let mut prfs: FastMap<(Operation, Fr, Fr), Fr> = FastMap::default();
+    let mut values: Vec<Element<P>> = Vec::with_capacity(nodes.len());
+    let mut inputs: FastMap<usize, Element<P>> = FastMap::default();
+    let mut prfs: FastMap<(Operation, Element<P>, Element<P>), Element<P>> = FastMap::default();
     for node in nodes.iter() {
         use Operation::*;
         let value = match node {
             // Constants evaluate to themselves
-            Node::Constant(c) => Fr::new((*c).into()),
+            Node::Constant(c) => Element::<P>::new((*c).into()),
 
             Node::MontConstant(_) => unimplemented!("should not be used"),
 
@@ -375,25 +490,31 @@ fn random_eval(nodes: &[Node]) -> Vec<Fr> {
             Node::Op(Neg, a, _) => -values[*a],
 
             // Input and non-algebraic ops are random functions
-            Node::Input(i) => *inputs.entry(*i).or_insert_with(|| Fr::rand(&mut rng)),
+            Node::Input(i) => *inputs
+                .entry(*i)
+                .or_insert_with(|| Element::<P>::rand(&mut rng)),
             Node::Op(op, a, b) => *prfs
                 .entry((*op, values[*a], values[*b]))
-                .or_insert_with(|| Fr::rand(&mut rng)),
+                .or_insert_with(|| Element::<P>::rand(&mut rng)),
         };
         values.push(value);
     }
     values
 }
 
-/// Value numbering
+/// Value numbering, over BN254's scalar field.
 pub fn value_numbering(nodes: &mut [Node], outputs: &mut [usize]) {
+    value_numbering_with::<ark_bn254::FrConfig>(nodes, outputs);
+}
+
+fn value_numbering_with<P: FieldConfig>(nodes: &mut [Node], outputs: &mut [usize]) {
     assert_valid(nodes);
 
     // Evaluate the graph in random field elements.
-    let values = random_eval(nodes);
+    let values = random_eval::<P>(nodes);
 
     // For nodes that are the same, pick the first index.
-    let mut first: FastMap<Fr, usize> = FastMap::default();
+    let mut first: FastMap<Element<P>, usize> = FastMap::default();
     first.reserve(values.len());
     let renumber: Vec<usize> = values
         .iter()
@@ -415,14 +536,17 @@ pub fn value_numbering(nodes: &mut [Node], outputs: &mut [usize]) {
     eprintln!("Global value numbering applied");
 }
 
-/// Probabilistic constant determination
+/// Probabilistic constant determination, over BN254's scalar field.
 pub fn constants(nodes: &mut [Node]) {
-    use ark_ff::PrimeField;
+    constants_with::<ark_bn254::FrConfig>(nodes);
+}
+
+fn constants_with<P: FieldConfig>(nodes: &mut [Node]) {
     assert_valid(nodes);
 
     // Evaluate the graph in random field elements.
-    let values_a = random_eval(nodes);
-    let values_b = random_eval(nodes);
+    let values_a = random_eval::<P>(nodes);
+    let values_b = random_eval::<P>(nodes);
 
     // Find all nodes with the same value.
     let mut constants = 0;
@@ -450,4 +574,105 @@ pub fn montgomery_form(nodes: &mut [Node]) {
         }
     }
     eprintln!("Converted to Montgomery form");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_configurations_are_their_fields() {
+        let modulus = |limbs: [u64; 4]| U256::from_limbs(limbs);
+        assert_eq!(
+            modulus(ark_bn254::FrConfig::MODULUS.0),
+            Field::BN128.modulus
+        );
+        assert_eq!(
+            modulus(FrBls12381Config::MODULUS.0),
+            Field::BLS12_381.modulus
+        );
+        assert_eq!(Fr::MODULUS_BIT_SIZE as usize, Field::BN128.bits);
+        assert_eq!(FrBls12381::MODULUS_BIT_SIZE as usize, Field::BLS12_381.bits);
+        assert_eq!(Field::from_prime("bn128"), Some(Field::BN128));
+        assert_eq!(Field::from_prime("bls12381"), Some(Field::BLS12_381));
+        assert_eq!(Field::from_prime("goldilocks"), None);
+        assert_eq!(Field::default(), Field::BN128);
+    }
+
+    #[test]
+    fn operations_follow_the_field() {
+        let (bn, bls) = (Field::BN128, Field::BLS12_381);
+        let one = U256::from(1);
+        // Canonical over BLS12-381, above the BN254 modulus.
+        let between = bn.modulus + U256::from(5);
+        assert_eq!(Operation::Add.eval_in(&bls, between, U256::ZERO), between);
+        assert_eq!(Operation::Add.eval(between, U256::ZERO), U256::from(5));
+        // -1 is below zero and squares to 1 in either field.
+        for field in Field::ALL {
+            let minus_one = field.modulus - one;
+            assert_eq!(Operation::Lt.eval_in(&field, minus_one, U256::ZERO), one);
+            assert_eq!(Operation::Mul.eval_in(&field, minus_one, minus_one), one);
+            assert_eq!(Operation::Neg.eval_in(&field, one, U256::ZERO), minus_one);
+        }
+        // BN254's (p - 1) / 2 + 1 is negative there and positive over BLS12-381.
+        let above_bn_half = (bn.modulus >> 1) + one;
+        assert_eq!(Operation::Lt.eval(above_bn_half, U256::ZERO), one);
+        assert_eq!(
+            Operation::Lt.eval_in(&bls, above_bn_half, U256::ZERO),
+            U256::ZERO
+        );
+        // A left shift keeps the field's bit length: 254 bits for BN254, 255 for BLS12-381.
+        let top = one << 253;
+        assert_eq!(Operation::Shl.eval(top, one), U256::ZERO);
+        assert_eq!(Operation::Shl.eval_in(&bls, top, one), one << 254);
+        // The element operations agree with the integer ones.
+        let (a, b) = (between, bls.modulus - U256::from(7));
+        for op in [
+            Operation::Mul,
+            Operation::Sub,
+            Operation::Lt,
+            Operation::Shr,
+        ] {
+            let operand = |v: U256| FrBls12381::new(v.into());
+            let shift_safe = if op == Operation::Shr {
+                U256::from(9)
+            } else {
+                b
+            };
+            let element: U256 = op.eval_fr(operand(a), operand(shift_safe)).into();
+            assert_eq!(element, op.eval_in(&bls, a, shift_safe), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn graphs_evaluate_and_optimize_in_their_field() {
+        let bls = Field::BLS12_381;
+        let r = bls.modulus;
+        let big = Field::BN128.modulus + U256::from(1);
+        // out = in * (big * 2) + in, with big * 2 folded.
+        let mut nodes = vec![
+            Node::Input(0),
+            Node::Constant(big),
+            Node::Constant(U256::from(2)),
+            Node::Op(Operation::Mul, 1, 2),
+            Node::Op(Operation::Mul, 0, 3),
+            Node::Op(Operation::Add, 4, 0),
+        ];
+        let mut outputs = vec![5];
+        let x = U256::from(3);
+        let expected = x.mul_mod(big.mul_mod(U256::from(2), r), r).add_mod(x, r);
+        assert_eq!(
+            evaluate_in(&bls, &nodes, &[x], &outputs).unwrap(),
+            vec![expected]
+        );
+        optimize_in(&bls, &mut nodes, &mut outputs);
+        assert!(nodes
+            .iter()
+            .all(|node| !matches!(node, Node::MontConstant(_))));
+        assert!(nodes.contains(&Node::Constant(big.mul_mod(U256::from(2), r))));
+        assert_eq!(
+            evaluate_in(&bls, &nodes, &[x], &outputs).unwrap(),
+            vec![expected]
+        );
+    }
 }

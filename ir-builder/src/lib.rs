@@ -4,8 +4,9 @@
 //! symbolically.
 //!
 //! The circuit is compiled in-process by circom 2.2.3's own front end with the
-//! settings `circom --O2` uses, so the witness layout is the one that command
-//! writes into the R1CS. Every template and function body then runs once:
+//! settings `circom --O2` uses, for BN254's scalar field (`bn128`, the default) or
+//! BLS12-381's (`bls12381`), so the witness layout is the one that command writes
+//! into the R1CS. Every template and function body then runs once:
 //! values known at build time are folded, and every operation on a value derived
 //! from an input becomes a graph node. The result is optimized and encoded with
 //! `curvy-signet-builder`, the graph format SIGNET artifacts are made from.
@@ -42,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use circom_code_producers::c_elements::c_code_generator::generate_hash_map;
 use curvy_signet_builder::graph::{self, Node};
-use curvy_signet_builder::HashSignalInfo;
+use curvy_signet_builder::{Field, HashSignalInfo};
 use eyre::{bail, Result, WrapErr};
 
 pub use compile::CIRCOM_VERSION;
@@ -83,10 +84,13 @@ pub struct Timings {
     pub optimize: Duration,
 }
 
-/// Where to look for includes, and what to do with the R1CS of the compilation.
+/// The field to compile for, where to look for includes, and what to do with the R1CS
+/// of the compilation.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct BuildOptions {
+    /// The field circom compiles for, as `circom --prime`: `bn128` unless set.
+    pub field: Field,
     /// Directories searched for includes, as `circom -l` searches them.
     pub include_paths: Vec<PathBuf>,
     /// Where to keep the R1CS of this compilation.
@@ -101,6 +105,11 @@ pub struct BuildOptions {
 impl BuildOptions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn field(mut self, field: Field) -> Self {
+        self.field = field;
+        self
     }
 
     pub fn include_path(mut self, path: impl Into<PathBuf>) -> Self {
@@ -155,7 +164,7 @@ pub fn build_graph(circuit: &Path, options: &BuildOptions) -> Result<BuiltGraph>
         .or(scratch.as_ref().map(ScratchFile::path));
 
     let started = Instant::now();
-    let circuit = compile::compile(circuit, &options.include_paths, r1cs_path)?;
+    let circuit = compile::compile(circuit, &options.include_paths, r1cs_path, &options.field)?;
     timings.compile = started.elapsed();
 
     if let (Some(expected), Some(path)) = (&expected, r1cs_path) {
@@ -176,7 +185,7 @@ pub fn build_graph(circuit: &Path, options: &BuildOptions) -> Result<BuiltGraph>
     let (mut nodes, mut signals) = executor::execute(&circuit)?;
     timings.execute = started.elapsed();
     let started = Instant::now();
-    graph::optimize(&mut nodes, &mut signals);
+    graph::optimize_in(&options.field, &mut nodes, &mut signals);
     timings.optimize = started.elapsed();
 
     let producer = &circuit.c_producer;

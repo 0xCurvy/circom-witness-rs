@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use curvy_signet_builder::Field;
 use ruint::aliases::U256;
 
 /// `tests/fixtures`.
@@ -51,6 +52,8 @@ pub struct Case {
     pub reason: Option<String>,
     /// An include tree the circuit needs, such as `circomlib`.
     pub needs: Option<String>,
+    /// The field the case compiles for, its `prime` (`bn128` when absent).
+    pub field: Field,
 }
 
 /// The cases of one list in `tests/fixtures/cases.json`: `witness`, `fails` or `rejected`.
@@ -67,6 +70,9 @@ pub fn cases(list: &str) -> Vec<Case> {
             input: text(entry, "input"),
             reason: text(entry, "reason"),
             needs: text(entry, "needs"),
+            field: text(entry, "prime").map_or(Field::BN128, |prime| {
+                Field::from_prime(&prime).unwrap_or_else(|| panic!("unknown prime {prime}"))
+            }),
         })
         .collect()
 }
