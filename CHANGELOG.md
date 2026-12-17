@@ -3,6 +3,24 @@
 Versioning restarts at `0.1.0` for this fork. Upstream's history through `v0.2.3` is in
 [its changelog](https://github.com/philsippl/circom-witness-rs/blob/master/CHANGELOG.md).
 
+## Unreleased
+
+### Breaking
+
+- `graph` functions, `Graph` and `Node` are generic over the field (`Node<F = ark_bn254::Fr>`); a node
+  list built without a type needs one (`Vec<Node>`).
+- `curvy-signet-ir-builder`: `BuiltGraph` has `prime` and `node_count` in place of `nodes`.
+
+### Added
+
+- BLS12-381 graphs: `Prime`, `fields::{Bn128, Bls12381}`, `graph::GraphField`, `init_field_graph`,
+  `calculate_witness_over`, `Operation::eval_in` and `Operation::checked_eval_in`.
+- `curvy-signet-ir-builder --prime bn128|bls12381` and `BuildOptions::prime`.
+- `--prime` in the `witness` and `compare` examples and `scripts/check-against-circom.sh`; fixtures checked
+  against circom on both primes.
+- The `witness` example and `scripts/check-against-circom.sh` read bus inputs (nested objects), named as
+  circom's witness calculator names them.
+
 ## 0.1.2
 
 ### Breaking
