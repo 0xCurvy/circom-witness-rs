@@ -13,6 +13,7 @@ exclude = ["ir-builder/"]
 
 [dependencies]
 ark-bn254 = { version = "0.5", features = ["std"] }
+ark-bls12-381 = { version = "0.5", default-features = false, features = ["scalar_field", "std"] }
 ark-ff = { version = "0.5", features = ["std"] }
 ark-serialize = { version = "0.5", features = ["derive"] }
 eyre = "0.6"

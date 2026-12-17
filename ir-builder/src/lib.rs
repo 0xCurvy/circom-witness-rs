@@ -4,8 +4,9 @@
 //! symbolically.
 //!
 //! The circuit is compiled in-process by circom 2.2.3's own front end with the
-//! settings `circom --O2` uses, so the witness layout is the one that command
-//! writes into the R1CS. Every template and function body then runs once:
+//! settings `circom --O2` uses, for the prime `--prime` names (`bn128` by default,
+//! or `bls12381`), so the witness layout is the one that command writes into the
+//! R1CS. The graph is over that prime's field; its encoding does not record which. Every template and function body then runs once:
 //! values known at build time are folded, and every operation on a value derived
 //! from an input becomes a graph node. The result is optimized and encoded with
 //! `curvy-signet-builder`, the graph format SIGNET artifacts are made from.
@@ -41,9 +42,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use circom_code_producers::c_elements::c_code_generator::generate_hash_map;
-use curvy_signet_builder::graph::{self, Node};
-use curvy_signet_builder::HashSignalInfo;
+use circom_compiler::compiler_interface::Circuit;
+use curvy_signet_builder::graph::{self, GraphField};
+use curvy_signet_builder::{fields, HashSignalInfo};
 use eyre::{bail, Result, WrapErr};
+
+pub use curvy_signet_builder::Prime;
 
 pub use compile::CIRCOM_VERSION;
 
@@ -51,22 +55,22 @@ use files::{same_file, ScratchFile};
 
 /// A graph in the encoding `curvy-signet-builder` reads and writes.
 pub struct BuiltGraph {
-    pub nodes: Vec<Node>,
+    /// The prime the circuit was compiled for, whose field the graph is over.
+    pub prime: Prime,
+    /// The number of graph nodes.
+    pub node_count: usize,
     pub signals: Vec<usize>,
     pub input_mapping: Vec<HashSignalInfo>,
     /// Where the build spent its time.
     pub timings: Timings,
+    bytes: Vec<u8>,
 }
 
 impl BuiltGraph {
     /// The postcard bytes of `(nodes, signals, input_mapping)`, as
-    /// `curvy_signet_builder::init_graph` reads them.
+    /// `curvy_signet_builder::init_field_graph` reads them for the graph's field.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        Ok(postcard::to_stdvec(&(
-            &self.nodes,
-            &self.signals,
-            &self.input_mapping,
-        ))?)
+        Ok(self.bytes.clone())
     }
 }
 
@@ -83,10 +87,13 @@ pub struct Timings {
     pub optimize: Duration,
 }
 
-/// Where to look for includes, and what to do with the R1CS of the compilation.
+/// The prime to compile for, where to look for includes, and what to do with the R1CS
+/// of the compilation.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct BuildOptions {
+    /// The prime the circuit is compiled for, as `circom --prime`: `bn128` by default.
+    pub prime: Prime,
     /// Directories searched for includes, as `circom -l` searches them.
     pub include_paths: Vec<PathBuf>,
     /// Where to keep the R1CS of this compilation.
@@ -101,6 +108,11 @@ pub struct BuildOptions {
 impl BuildOptions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn prime(mut self, prime: Prime) -> Self {
+        self.prime = prime;
+        self
     }
 
     pub fn include_path(mut self, path: impl Into<PathBuf>) -> Self {
@@ -155,7 +167,7 @@ pub fn build_graph(circuit: &Path, options: &BuildOptions) -> Result<BuiltGraph>
         .or(scratch.as_ref().map(ScratchFile::path));
 
     let started = Instant::now();
-    let circuit = compile::compile(circuit, &options.include_paths, r1cs_path)?;
+    let circuit = compile::compile(circuit, &options.include_paths, r1cs_path, options.prime)?;
     timings.compile = started.elapsed();
 
     if let (Some(expected), Some(path)) = (&expected, r1cs_path) {
@@ -172,8 +184,21 @@ pub fn build_graph(circuit: &Path, options: &BuildOptions) -> Result<BuiltGraph>
     }
     drop(scratch);
 
+    match options.prime {
+        Prime::Bn128 => finish::<fields::Bn128>(&circuit, options.prime, timings),
+        Prime::Bls12381 => finish::<fields::Bls12381>(&circuit, options.prime, timings),
+    }
+}
+
+/// Executes the compiled circuit over `F`, the field of `prime`, optimizes the graph
+/// and encodes it.
+fn finish<F: GraphField>(
+    circuit: &Circuit,
+    prime: Prime,
+    mut timings: Timings,
+) -> Result<BuiltGraph> {
     let started = Instant::now();
-    let (mut nodes, mut signals) = executor::execute(&circuit)?;
+    let (mut nodes, mut signals) = executor::execute::<F>(circuit, prime)?;
     timings.execute = started.elapsed();
     let started = Instant::now();
     graph::optimize(&mut nodes, &mut signals);
@@ -190,11 +215,14 @@ pub fn build_graph(circuit: &Path, options: &BuildOptions) -> Result<BuiltGraph>
         signalid,
         signalsize,
     })
-    .collect();
+    .collect::<Vec<_>>();
+    let bytes = postcard::to_stdvec(&(&nodes, &signals, &input_mapping))?;
     Ok(BuiltGraph {
-        nodes,
+        prime,
+        node_count: nodes.len(),
         signals,
         input_mapping,
         timings,
+        bytes,
     })
 }
