@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "curvy-signet-builder"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "ark-bls12-381",
  "ark-bn254",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "curvy-signet-ir-builder"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "code_producers",
  "compiler",

@@ -3,7 +3,7 @@
 Versioning restarts at `0.1.0` for this fork. Upstream's history through `v0.2.3` is in
 [its changelog](https://github.com/philsippl/circom-witness-rs/blob/master/CHANGELOG.md).
 
-## Unreleased
+## 0.2.0
 
 ### Breaking
 
