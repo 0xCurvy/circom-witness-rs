@@ -69,7 +69,13 @@
     { "circuit": "circomlib_mix.circom", "input": "bls12381-circomlib-differ.json", "needs": "circomlib", "prime": "bls12381" },
     { "circuit": "semantics.circom", "input": "bls12381-semantics-minus-255.json", "prime": "bls12381" },
     { "circuit": "semantics.circom", "input": "bls12381-semantics-minus-256.json", "prime": "bls12381" },
-    { "circuit": "fold.circom", "input": "fold-bls12381.json", "prime": "bls12381" }
+    { "circuit": "fold.circom", "input": "fold-bls12381.json", "prime": "bls12381" },
+    { "circuit": "semantics.circom", "input": "bls12381-semantics-minus-253.json", "prime": "bls12381" },
+    { "circuit": "semantics.circom", "input": "bls12381-semantics-between.json", "prime": "bls12381" },
+    { "circuit": "semantics.circom", "input": "bls12381-semantics-half-b.json", "prime": "bls12381" },
+    { "circuit": "semantics.circom", "input": "bls12381-semantics-minus-1-b.json", "prime": "bls12381" },
+    { "circuit": "semantics.circom", "input": "bls12381-semantics-minus-254-b.json", "prime": "bls12381" },
+    { "circuit": "semantics.circom", "input": "bls12381-semantics-minus-255-b.json", "prime": "bls12381" }
   ],
   "fails": [
     { "circuit": "eager_out_of_range.circom", "input": "eager-out-of-range-high.json" },
