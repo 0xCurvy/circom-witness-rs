@@ -5,15 +5,14 @@
 use circom_compiler::intermediate_representation::ir_interface::{
     ComputeBucket, Instruction, OperatorType, ValueType,
 };
-use curvy_signet_builder::graph::Operation;
-use curvy_signet_builder::M;
+use curvy_signet_builder::graph::{modulus, GraphField, Operation};
 use eyre::{bail, eyre, Result};
 use ruint::aliases::U256;
 use smallvec::{smallvec, SmallVec};
 
 use super::{first, Executor, Frame, Value};
 
-impl Executor<'_> {
+impl<F: GraphField> Executor<'_, F> {
     pub(super) fn eval(&mut self, instruction: &Instruction, frame: &mut Frame) -> Result<Value> {
         match instruction {
             Instruction::Value(value) => Ok(match value.parse_as {
@@ -142,11 +141,14 @@ impl Executor<'_> {
                 self.graph.raw_op(Operation::Eq, a, zero)?
             }
             Op::Complement => {
-                // circom complements the 254-bit representation and reduces it. For a
-                // canonical value that is (2^254 - 1) - a, i.e. ((2^254 - 1) mod p) - a.
+                // circom complements the representation in the modulus's bit length
+                // `bits` (254 for bn128, 255 for bls12381) and reduces it. For a
+                // canonical value that is (2^bits - 1) - a, i.e.
+                // ((2^bits - 1) mod p) - a.
                 let a = first(next()?)?;
-                let mask = (U256::from(1) << 254) - U256::from(1);
-                let mask = self.graph.constant(mask % M);
+                let bits = F::MODULUS_BIT_SIZE as usize;
+                let mask = (U256::from(1) << bits) - U256::from(1);
+                let mask = self.graph.constant(mask % modulus::<F>());
                 self.graph.raw_op(Operation::Sub, mask, a)?
             }
             binary => {

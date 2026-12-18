@@ -6,12 +6,13 @@
 use circom_compiler::intermediate_representation::ir_interface::{
     Instruction, InstructionList, ObtainMeta, StoreBucket,
 };
+use curvy_signet_builder::graph::GraphField;
 use eyre::{bail, Result, WrapErr};
 use ruint::aliases::U256;
 
 use super::{Executor, Flow, Frame};
 
-impl Executor<'_> {
+impl<F: GraphField> Executor<'_, F> {
     pub(super) fn execute(&mut self, body: &InstructionList, frame: &mut Frame) -> Result<Flow> {
         for instruction in body {
             let flow = self
