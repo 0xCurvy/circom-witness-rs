@@ -103,49 +103,6 @@ fn a_different_r1cs_writes_nothing_and_removes_the_old_graph() {
 }
 
 #[test]
-fn an_r1cs_for_the_other_prime_is_refused() {
-    let work = work("other-prime");
-    let r1cs = work.join("levels-bls12381.r1cs");
-    let graph = work.join("graph.bin");
-    let kept = builder(&[
-        &circuit("levels.circom"),
-        "-o".as_ref(),
-        &work.join("bls12381.bin"),
-        "--prime".as_ref(),
-        "bls12381".as_ref(),
-        "--r1cs".as_ref(),
-        &r1cs,
-    ]);
-    assert!(kept.status.success(), "{}", stderr(&kept));
-    assert!(stderr(&kept).contains("over bls12381"), "{}", stderr(&kept));
-    let checked = builder(&[
-        &circuit("levels.circom"),
-        "-o".as_ref(),
-        &work.join("checked.bin"),
-        "-p".as_ref(),
-        "bls12381".as_ref(),
-        "--expect-r1cs".as_ref(),
-        &r1cs,
-    ]);
-    assert!(checked.status.success(), "{}", stderr(&checked));
-    let refused = builder(&[
-        &circuit("levels.circom"),
-        "-o".as_ref(),
-        &graph,
-        "--expect-r1cs".as_ref(),
-        &r1cs,
-    ]);
-    assert!(!refused.status.success());
-    assert!(
-        stderr(&refused).contains("does not describe the compiled circuit"),
-        "{}",
-        stderr(&refused)
-    );
-    assert!(!graph.exists());
-    assert_no_partial_files(&work);
-}
-
-#[test]
 fn the_expected_r1cs_is_never_overwritten() {
     let work = work("aliasing");
     let r1cs = work.join("key.r1cs");

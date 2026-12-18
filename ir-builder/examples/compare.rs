@@ -1,27 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Curvy Protocol d.o.o.
 //! Compares the full witnesses two graphs compute for the same random inputs:
-//! `cargo run --example compare -- [--prime <name>] a.bin b.bin [trials]`. Both
-//! graphs are evaluated over the field of `--prime` (`bn128` by default, or
-//! `bls12381`).
+//! `cargo run --example compare -- a.bin b.bin [trials]`.
 //!
 //! Witness generation does not check constraints, so random inputs exercise every
 //! node. An input that makes evaluation fail must make both graphs fail, and at
 //! least one input must give both graphs a witness: a comparison in which every
 //! trial failed proves nothing and fails too.
 
-#[path = "../tests/support/mod.rs"]
-mod support;
-
 use std::collections::BTreeMap;
 
-use curvy_signet_builder::fields::{Bls12381, Bn128};
-use curvy_signet_builder::graph::{self, GraphField};
-use curvy_signet_builder::{get_inputs_size, init_field_graph, Graph, Prime};
+use curvy_signet_builder::{get_inputs_size, graph, init_graph, Graph, M};
 use rand::Rng;
 use ruint::aliases::U256;
 
-fn evaluate<F: GraphField>(graph: &Graph<F>, inputs: &[U256]) -> Result<Vec<U256>, String> {
+fn evaluate(graph: &Graph, inputs: &[U256]) -> Result<Vec<U256>, String> {
     graph::evaluate(&graph.nodes, inputs, &graph.signals).map_err(|error| error.to_string())
 }
 
@@ -35,24 +28,16 @@ fn reason(error: &str) -> String {
 }
 
 fn main() -> eyre::Result<()> {
-    let (prime, arguments) = support::prime_option(std::env::args().skip(1).collect())?;
+    let arguments: Vec<String> = std::env::args().collect();
     eyre::ensure!(
-        (2..=3).contains(&arguments.len()),
-        "usage: compare [--prime <name>] <a.bin> <b.bin> [trials]"
+        (3..=4).contains(&arguments.len()),
+        "usage: compare <a.bin> <b.bin> [trials]"
     );
-    let trials: usize = arguments.get(2).map_or(Ok(20), |text| text.parse())?;
-    match prime {
-        Prime::Bn128 => compare::<Bn128>(&arguments[0], &arguments[1], trials, prime),
-        Prime::Bls12381 => compare::<Bls12381>(&arguments[0], &arguments[1], trials, prime),
-    }
-}
+    let a = init_graph(&std::fs::read(&arguments[1])?)?;
+    let b = init_graph(&std::fs::read(&arguments[2])?)?;
+    let trials: usize = arguments.get(3).map_or(Ok(20), |text| text.parse())?;
 
-fn compare<F: GraphField>(a: &str, b: &str, trials: usize, prime: Prime) -> eyre::Result<()> {
-    let a = init_field_graph::<F>(&std::fs::read(a)?)?;
-    let b = init_field_graph::<F>(&std::fs::read(b)?)?;
-    let modulus = prime.modulus();
-
-    let mapping = |graph: &Graph<F>| {
+    let mapping = |graph: &Graph| {
         let mut entries: Vec<_> = graph
             .input_mapping
             .iter()
@@ -85,7 +70,7 @@ fn compare<F: GraphField>(a: &str, b: &str, trials: usize, prime: Prime) -> eyre
             // Mix full-width field elements with small values and bits, which reach
             // more branches of comparisons, bit decompositions and selects.
             *value = match trial % 3 {
-                0 => rng.gen::<U256>() % modulus,
+                0 => rng.gen::<U256>() % M,
                 1 => U256::from(rng.gen::<u8>() & 1),
                 _ => U256::from(rng.gen::<u16>()),
             };

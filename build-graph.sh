@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds a witness graph from a circom circuit with curvy-signet-ir-builder.
 #
-#   ./build-graph.sh circuit.circom -o graph.bin [--prime bn128|bls12381] \
-#     [-l include_dir]... [--expect-r1cs proving_key.r1cs] [--r1cs circuit.r1cs] [--timings]
+#   ./build-graph.sh circuit.circom -o graph.bin [-l include_dir]... \
+#     [--expect-r1cs proving_key.r1cs] [--r1cs circuit.r1cs] [--timings]
 #
 # The arguments are the builder's own (`./build-graph.sh --help` lists them), and
 # paths are relative to where you run it. The first run compiles the builder, which

@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # Checks the IR builder against circom itself.
 #
-#   scripts/check-against-circom.sh [--prime <name>] <circuit.circom> <input.json> [include dir]...
+#   scripts/check-against-circom.sh <circuit.circom> <input.json> [include dir]...
 #   scripts/check-against-circom.sh --all [--circomlib <dir>] [--update-expected]
 #
 # For one case, the builder's compilation must describe the circuit `circom --O2`
 # writes to its R1CS (`--expect-r1cs`), and the graph's witness must equal the one
-# circom's WASM computes for the input. Both compile for --prime (bn128, the
-# default, or bls12381), and the graph is evaluated over that prime's field.
+# circom's WASM computes for the input.
 #
-# --all runs every case in tests/fixtures/cases.json, each for the prime it names
-# (bn128 when it names none): each witness case as above and against its file in
-# tests/fixtures/expected, and each failing case, whose graph must refuse the input. Cases that need circomlib run only with --circomlib, a
+# --all runs every case in tests/fixtures/cases.json: each witness case as above and
+# against its file in tests/fixtures/expected, and each failing case, whose graph
+# must refuse the input. Cases that need circomlib run only with --circomlib, a
 # directory holding circomlib/ (such as a node_modules). --update-expected rewrites
 # the expected files from circom's witnesses instead of comparing with them; the
 # graph must still agree with circom.
@@ -34,7 +33,6 @@ cargo build --quiet --release --locked --manifest-path "$ROOT/Cargo.toml" \
 BUILDER="$CARGO_TARGET_DIR/release/curvy-signet-ir-builder"
 WITNESS="$CARGO_TARGET_DIR/release/examples/witness"
 UPDATE=0
-PRIME=bn128
 
 # circom's witness for input $3, from the WASM in directory $1 named $2.
 circom_witness() {
@@ -58,10 +56,9 @@ build() {
   local name
   name="$(basename "$circuit" .circom)"
   rm -rf "$work" && mkdir -p "$work"
-  circom "$circuit" --O2 --prime "$PRIME" --r1cs --wasm "${includes[@]+"${includes[@]}"}" \
-    -o "$work" > "$work/circom.log" 2>&1 \
+  circom "$circuit" --O2 --r1cs --wasm "${includes[@]+"${includes[@]}"}" -o "$work" > "$work/circom.log" 2>&1 \
     || { tail -20 "$work/circom.log" >&2; return 1; }
-  "$BUILDER" "$circuit" --prime "$PRIME" "${includes[@]+"${includes[@]}"}" -o "$work/graph.bin" \
+  "$BUILDER" "$circuit" "${includes[@]+"${includes[@]}"}" -o "$work/graph.bin" \
     --expect-r1cs "$work/$name.r1cs" > "$work/build.log" 2>&1 \
     || { tail -20 "$work/build.log" >&2; return 1; }
   echo "$work"
@@ -74,9 +71,9 @@ check() {
   input="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
   name="$(basename "$circuit" .circom)"
   shift 2
-  work="$(build "$circuit" "$name-$(basename "$input" .json)-$PRIME" "$@")"
+  work="$(build "$circuit" "$name-$(basename "$input" .json)" "$@")"
   circom_witness "$work/${name}_js" "$name" "$input" > "$work/circom-witness.json"
-  "$WITNESS" --prime "$PRIME" "$work/graph.bin" "$input" > "$work/graph-witness.json"
+  "$WITNESS" "$work/graph.bin" "$input" > "$work/graph-witness.json"
   test -s "$work/circom-witness.json" && test -s "$work/graph-witness.json" \
     || { echo "$name $(basename "$input"): no witness" >&2; return 1; }
   if ! cmp -s "$work/circom-witness.json" "$work/graph-witness.json"; then
@@ -92,36 +89,31 @@ check() {
     echo "$name $(basename "$input"): circom's witness differs from $expected" >&2
     return 1
   fi
-  echo "$name $(basename "$input") ($PRIME): same circuit as circom's R1CS, witness identical ($(tr ',' '\n' < "$work/graph-witness.json" | wc -l | tr -d ' ') signals)"
+  echo "$name $(basename "$input"): same circuit as circom's R1CS, witness identical ($(tr ',' '\n' < "$work/graph-witness.json" | wc -l | tr -d ' ') signals)"
 }
 
 # Checks that the graph of circuit $1 refuses input $2.
 check_fails() {
   local circuit="$1" input="$2" name work
   name="$(basename "$circuit" .circom)"
-  work="$(build "$circuit" "$name-$(basename "$input" .json)-$PRIME")"
-  if "$WITNESS" --prime "$PRIME" "$work/graph.bin" "$input" > /dev/null 2>&1; then
-    echo "$name $(basename "$input") ($PRIME): the graph computed a witness" >&2
+  work="$(build "$circuit" "$name-$(basename "$input" .json)")"
+  if "$WITNESS" "$work/graph.bin" "$input" > /dev/null 2>&1; then
+    echo "$name $(basename "$input"): the graph computed a witness" >&2
     return 1
   fi
-  echo "$name $(basename "$input") ($PRIME): the graph refuses the input, as expected"
+  echo "$name $(basename "$input"): the graph refuses the input, as expected"
 }
 
-# One "<list> <circuit> <input> <needs> <prime>" line per case in cases.json.
+# One "<list> <circuit> <input> <needs>" line per case in cases.json.
 cases() {
   node -e '
 const cases = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
 for (const list of ["witness", "fails"])
-  for (const c of cases[list])
-    console.log([list, c.circuit, c.input, c.needs || "-", c.prime || "bn128"].join(" "));
+  for (const c of cases[list]) console.log([list, c.circuit, c.input, c.needs || "-"].join(" "));
 ' "$FIXTURES/cases.json"
 }
 
 if [[ "${1:-}" != --all ]]; then
-  if [[ "${1:-}" == --prime ]]; then
-    PRIME="${2:?--prime needs a name}"
-    shift 2
-  fi
   [[ $# -ge 2 ]] || { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
   check "$@"
   exit
@@ -136,7 +128,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 ran=0
-while read -r list circuit input needs PRIME; do
+while read -r list circuit input needs; do
   includes=()
   if [[ "$needs" == circomlib ]]; then
     [[ -n "$CIRCOMLIB" ]] || { echo "skipped $circuit $input: needs --circomlib"; continue; }

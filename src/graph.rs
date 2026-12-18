@@ -1,7 +1,8 @@
 use std::{cmp::Ordering, collections::HashMap, ops::Shr};
 
+use crate::M;
 use ark_bn254::Fr;
-use ark_ff::{BigInt, PrimeField};
+use ark_ff::Zero;
 use eyre::bail;
 use num_bigint::BigUint;
 use ruint::aliases::U256;
@@ -59,174 +60,129 @@ pub enum Operation {
     IDiv,
 }
 
-/// A prime field a graph is built and evaluated over: one whose elements fit four
-/// 64-bit limbs, as BN254's and BLS12-381's scalar fields do.
-pub trait GraphField: PrimeField<BigInt = BigInt<4>> {}
-
-impl<F: PrimeField<BigInt = BigInt<4>>> GraphField for F {}
-
-/// The modulus of `F`.
-pub fn modulus<F: GraphField>() -> U256 {
-    U256::from_limbs(F::MODULUS.0)
-}
-
-/// The canonical integer of `value`.
-fn to_u256<F: GraphField>(value: F) -> U256 {
-    U256::from_limbs(value.into_bigint().0)
-}
-
-/// `value` reduced into `F`.
-fn from_u256<F: GraphField>(value: U256) -> F {
-    F::from_le_bytes_mod_order(&value.to_le_bytes::<32>())
-}
-
 /// A graph node. Like [`Operation`], its declaration order is the encoding.
-///
-/// `F` is the field the graph is over; a `MontConstant` encodes as the 32
-/// little-endian bytes of its canonical value, whatever the field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "F: CanonicalSerialize",
-    deserialize = "F: CanonicalDeserialize"
-))]
-pub enum Node<F = Fr> {
+pub enum Node {
     Input(usize),
     Constant(U256),
     #[serde(serialize_with = "ark_se", deserialize_with = "ark_de")]
-    MontConstant(F),
+    MontConstant(Fr),
     Op(Operation, usize, usize),
 }
 
-/// circom's ordering, which reads an element above `(m - 1) / 2` as negative.
-fn cmp_balanced(a: U256, b: U256, m: U256) -> Ordering {
-    match (a > m.shr(1), b > m.shr(1)) {
+fn cmp_balanced(a: U256, b: U256) -> Ordering {
+    match (a > M.shr(1), b > M.shr(1)) {
         (false, true) => Ordering::Greater,
         (true, false) => Ordering::Less,
         (false, false) => a.cmp(&b),
         (true, true) => {
             // both negative: compare reversed
-            let ma = m - a;
-            let mb = m - b;
+            let ma = M - a;
+            let mb = M - b;
             mb.cmp(&ma)
         }
     }
 }
 
 impl Operation {
-    /// [`Operation::eval_in`] over BN254's scalar field.
     pub fn eval(&self, a: U256, b: U256) -> U256 {
-        self.eval_in::<Fr>(a, b)
-    }
-
-    /// The operation on `a` and `b`, reduced into `F`, as circom computes it over
-    /// that field. Panics where [`Operation::checked_eval_in`] returns `None`.
-    pub fn eval_in<F: GraphField>(&self, a: U256, b: U256) -> U256 {
-        let m = modulus::<F>();
-        let bits = F::MODULUS_BIT_SIZE as usize;
-        let a = a % m;
-        let b = b % m;
+        let a = a % M;
+        let b = b % M;
         use Operation::*;
         match self {
-            Add => a.add_mod(b, m),
-            Sub => a.add_mod(m - b, m),
-            Mul => a.mul_mod(b, m),
+            Add => a.add_mod(b, M),
+            Sub => a.add_mod(M - b, M),
+            Mul => a.mul_mod(b, M),
             Eq => U256::from(a == b),
             Neq => U256::from(a != b),
-            Lt => U256::from(cmp_balanced(a, b, m).is_lt()),
-            Gt => U256::from(cmp_balanced(a, b, m).is_gt()),
-            Leq => U256::from(cmp_balanced(a, b, m).is_le()),
-            Geq => U256::from(cmp_balanced(a, b, m).is_ge()),
+            Lt => U256::from(cmp_balanced(a, b).is_lt()),
+            Gt => U256::from(cmp_balanced(a, b).is_gt()),
+            Leq => U256::from(cmp_balanced(a, b).is_le()),
+            Geq => U256::from(cmp_balanced(a, b).is_ge()),
             Lor => U256::from(a != U256::ZERO || b != U256::ZERO),
-            Shl => compute_shl(a, b, m, bits),
-            Shr => compute_shr(a, b, m),
-            Band => a.bitand(b) % m,
-            Bor => a.bitor(b) % m,
-            Bxor => a.bitxor(b) % m,
+            Shl => compute_shl(a, b),
+            Shr => compute_shr(a, b),
+            Band => a.bitand(b) % M,
+            Bor => a.bitor(b) % M,
+            Bxor => a.bitxor(b) % M,
             Land => U256::from(a != U256::ZERO && b != U256::ZERO),
-            Neg => (m - a) % m,
-            Inv => a.inv_mod(m).unwrap(),
-            Div => a.mul_mod(b.inv_mod(m).unwrap(), m),
+            Neg => (M - a) % M,
+            Inv => a.inv_mod(M).unwrap(),
+            Div => a.mul_mod(b.inv_mod(M).unwrap(), M),
             Mod => a.reduce_mod(b),
-            Pow => a.pow_mod(b, m),
+            Pow => a.pow_mod(b, M),
             IDiv => a / b,
             _ => unimplemented!("operator {:?} not implemented", self),
         }
     }
 
-    /// [`Operation::checked_eval_in`] over BN254's scalar field.
+    /// `eval`, or `None` where evaluation fails: a zero divisor, the inverse of zero,
+    /// or a shift amount outside `0..256`.
     pub fn checked_eval(&self, a: U256, b: U256) -> Option<U256> {
-        self.checked_eval_in::<Fr>(a, b)
-    }
-
-    /// [`Operation::eval_in`], or `None` where evaluation fails: a zero divisor, the
-    /// inverse of zero, or a shift amount outside `0..256`.
-    pub fn checked_eval_in<F: GraphField>(&self, a: U256, b: U256) -> Option<U256> {
-        let m = modulus::<F>();
         use Operation::*;
         let zero_operand = match self {
-            Div | IDiv | Mod => b % m == U256::ZERO,
-            Inv => a % m == U256::ZERO,
+            Div | IDiv | Mod => b % M == U256::ZERO,
+            Inv => a % M == U256::ZERO,
             _ => false,
         };
-        let shift_out_of_range = matches!(self, Shl | Shr) && b % m >= uint!(256);
-        (!zero_operand && !shift_out_of_range).then(|| self.eval_in::<F>(a, b))
+        let shift_out_of_range = matches!(self, Shl | Shr) && b % M >= uint!(256);
+        (!zero_operand && !shift_out_of_range).then(|| self.eval(a, b))
     }
 
     /// Why `eval_fr` cannot evaluate this operation on `a` and `b`, if it cannot.
-    fn failure<F: GraphField>(&self, a: F, b: F) -> Option<&'static str> {
+    fn failure(&self, a: Fr, b: Fr) -> Option<&'static str> {
         use Operation::*;
         match self {
             Div | IDiv | Mod if b.is_zero() => Some("division or modulus by zero"),
             Inv if a.is_zero() => Some("inverse of zero"),
-            Shl | Shr if to_u256(b) >= uint!(256_U256) => Some("shift amount outside 0..256"),
+            Shl | Shr if Into::<U256>::into(b) >= uint!(256_U256) => {
+                Some("shift amount outside 0..256")
+            }
             _ => None,
         }
     }
 
-    /// The operation on field elements of `F`, as circom computes it over that field.
-    pub fn eval_fr<F: GraphField>(&self, a: F, b: F) -> F {
+    pub fn eval_fr(&self, a: Fr, b: Fr) -> Fr {
         use Operation::*;
         match self {
             Add => a + b,
             Sub => a - b,
             Mul => a * b,
-            Eq => F::from(a == b),
+            Eq => (a == b).into(),
             Neg => -a,
             Div => a / b,
             IDiv => {
                 let a: BigUint = a.into();
                 let b: BigUint = b.into();
-                F::from(a / b)
+                Fr::from(a / b)
             }
             Mod => {
                 let a: BigUint = a.into();
                 let b: BigUint = b.into();
-                F::from(a % b)
+                Fr::from(a % b)
             }
             // Evaluate non-field operations in Circom's canonical integer
             // representation, then return to the scalar field.
-            _ => from_u256(self.eval_in::<F>(to_u256(a), to_u256(b))),
+            _ => Fr::new(self.eval(a.into(), b.into()).into()),
         }
     }
 }
 
-/// circom's `a << b` for `b < 256`: the shifted value masked to the modulus's `bits`
-/// and reduced.
-fn compute_shl(a: U256, b: U256, m: U256, bits: usize) -> U256 {
+fn compute_shl(a: U256, b: U256) -> U256 {
     assert!(b < uint!(256));
     let s = b.as_limbs()[0] as usize;
-    let mask = (U256::ONE << bits) - U256::ONE;
-    ((a << s) & mask) % m
+    let mask = (U256::ONE << 254) - U256::ONE;
+    ((a << s) & mask) % M
 }
 
-fn compute_shr(a: U256, b: U256, m: U256) -> U256 {
+fn compute_shr(a: U256, b: U256) -> U256 {
     assert!(b < uint!(256));
     let s = b.as_limbs()[0] as usize;
-    (a >> s) % m
+    (a >> s) % M
 }
 
 /// All references must be backwards.
-fn assert_valid<F>(nodes: &[Node<F>]) {
+fn assert_valid(nodes: &[Node]) {
     for (i, node) in nodes.iter().enumerate() {
         if let Node::Op(_, a, b) = node {
             assert!(*a < i);
@@ -235,7 +191,7 @@ fn assert_valid<F>(nodes: &[Node<F>]) {
     }
 }
 
-pub fn optimize<F: GraphField>(nodes: &mut Vec<Node<F>>, outputs: &mut [usize]) {
+pub fn optimize(nodes: &mut Vec<Node>, outputs: &mut [usize]) {
     tree_shake(nodes, outputs);
     propagate(nodes);
     value_numbering(nodes, outputs);
@@ -244,22 +200,17 @@ pub fn optimize<F: GraphField>(nodes: &mut Vec<Node<F>>, outputs: &mut [usize]) 
     montgomery_form(nodes);
 }
 
-/// The witness signals `outputs` names, computed over `F` from the input buffer.
-pub fn evaluate<F: GraphField>(
-    nodes: &[Node<F>],
-    inputs: &[U256],
-    outputs: &[usize],
-) -> eyre::Result<Vec<U256>> {
+pub fn evaluate(nodes: &[Node], inputs: &[U256], outputs: &[usize]) -> eyre::Result<Vec<U256>> {
     assert_valid(nodes);
 
     // Evaluate the graph.
     let mut values = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter().enumerate() {
         let value = match node {
-            Node::Constant(c) => from_u256::<F>(*c),
+            Node::Constant(c) => Fr::new(c.into()),
             Node::MontConstant(c) => *c,
             Node::Input(i) => match inputs.get(*i) {
-                Some(input) => from_u256::<F>(*input),
+                Some(input) => Fr::new(input.into()),
                 None => {
                     return Err(eyre::eyre!(
                         "input signal {i} is outside the {}-entry input buffer",
@@ -281,14 +232,14 @@ pub fn evaluate<F: GraphField>(
     // Convert from Montgomery form and return the outputs.
     let mut out = vec![U256::ZERO; outputs.len()];
     for i in 0..outputs.len() {
-        out[i] = to_u256(values[outputs[i]]);
+        out[i] = values[outputs[i]].into();
     }
 
     Ok(out)
 }
 
 /// Constant propagation
-pub fn propagate<F: GraphField>(nodes: &mut [Node<F>]) {
+pub fn propagate(nodes: &mut [Node]) {
     assert_valid(nodes);
     let mut constants = 0_usize;
     for i in 0..nodes.len() {
@@ -296,7 +247,7 @@ pub fn propagate<F: GraphField>(nodes: &mut [Node<F>]) {
             if let (Node::Constant(va), Node::Constant(vb)) = (nodes[a].clone(), nodes[b].clone()) {
                 // An operation that cannot be evaluated stays in the graph, so witness
                 // generation fails on it as the circuit would.
-                if let Some(value) = op.checked_eval_in::<F>(va, vb) {
+                if let Some(value) = op.checked_eval(va, vb) {
                     nodes[i] = Node::Constant(value);
                     constants += 1;
                 }
@@ -319,7 +270,7 @@ pub fn propagate<F: GraphField>(nodes: &mut [Node<F>]) {
 }
 
 /// Remove unused nodes
-pub fn tree_shake<F>(nodes: &mut Vec<Node<F>>, outputs: &mut [usize]) {
+pub fn tree_shake(nodes: &mut Vec<Node>, outputs: &mut [usize]) {
     assert_valid(nodes);
 
     // Mark all nodes that are used.
@@ -401,16 +352,17 @@ impl std::hash::Hasher for LimbHasher {
 type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<LimbHasher>>;
 
 /// Randomly evaluate the graph
-fn random_eval<F: GraphField>(nodes: &[Node<F>]) -> Vec<F> {
+fn random_eval(nodes: &[Node]) -> Vec<Fr> {
+    use ark_ff::UniformRand;
     let mut rng = rand::thread_rng();
-    let mut values: Vec<F> = Vec::with_capacity(nodes.len());
-    let mut inputs: FastMap<usize, F> = FastMap::default();
-    let mut prfs: FastMap<(Operation, F, F), F> = FastMap::default();
+    let mut values: Vec<Fr> = Vec::with_capacity(nodes.len());
+    let mut inputs: FastMap<usize, Fr> = FastMap::default();
+    let mut prfs: FastMap<(Operation, Fr, Fr), Fr> = FastMap::default();
     for node in nodes.iter() {
         use Operation::*;
         let value = match node {
             // Constants evaluate to themselves
-            Node::Constant(c) => from_u256::<F>(*c),
+            Node::Constant(c) => Fr::new((*c).into()),
 
             Node::MontConstant(_) => unimplemented!("should not be used"),
 
@@ -423,10 +375,10 @@ fn random_eval<F: GraphField>(nodes: &[Node<F>]) -> Vec<F> {
             Node::Op(Neg, a, _) => -values[*a],
 
             // Input and non-algebraic ops are random functions
-            Node::Input(i) => *inputs.entry(*i).or_insert_with(|| F::rand(&mut rng)),
+            Node::Input(i) => *inputs.entry(*i).or_insert_with(|| Fr::rand(&mut rng)),
             Node::Op(op, a, b) => *prfs
                 .entry((*op, values[*a], values[*b]))
-                .or_insert_with(|| F::rand(&mut rng)),
+                .or_insert_with(|| Fr::rand(&mut rng)),
         };
         values.push(value);
     }
@@ -434,14 +386,14 @@ fn random_eval<F: GraphField>(nodes: &[Node<F>]) -> Vec<F> {
 }
 
 /// Value numbering
-pub fn value_numbering<F: GraphField>(nodes: &mut [Node<F>], outputs: &mut [usize]) {
+pub fn value_numbering(nodes: &mut [Node], outputs: &mut [usize]) {
     assert_valid(nodes);
 
     // Evaluate the graph in random field elements.
     let values = random_eval(nodes);
 
     // For nodes that are the same, pick the first index.
-    let mut first: FastMap<F, usize> = FastMap::default();
+    let mut first: FastMap<Fr, usize> = FastMap::default();
     first.reserve(values.len());
     let renumber: Vec<usize> = values
         .iter()
@@ -464,7 +416,8 @@ pub fn value_numbering<F: GraphField>(nodes: &mut [Node<F>], outputs: &mut [usiz
 }
 
 /// Probabilistic constant determination
-pub fn constants<F: GraphField>(nodes: &mut [Node<F>]) {
+pub fn constants(nodes: &mut [Node]) {
+    use ark_ff::PrimeField;
     assert_valid(nodes);
 
     // Evaluate the graph in random field elements.
@@ -478,7 +431,7 @@ pub fn constants<F: GraphField>(nodes: &mut [Node<F>]) {
             continue;
         }
         if values_a[i] == values_b[i] {
-            nodes[i] = Node::Constant(to_u256(values_a[i]));
+            nodes[i] = Node::Constant(U256::from_limbs(values_a[i].into_bigint().0));
             constants += 1;
         }
     }
@@ -486,11 +439,11 @@ pub fn constants<F: GraphField>(nodes: &mut [Node<F>]) {
 }
 
 /// Convert to Montgomery form
-pub fn montgomery_form<F: GraphField>(nodes: &mut [Node<F>]) {
+pub fn montgomery_form(nodes: &mut [Node]) {
     for node in nodes.iter_mut() {
         use Node::*;
         match node {
-            Constant(c) => *node = MontConstant(from_u256::<F>(*c)),
+            Constant(c) => *node = MontConstant(Fr::new((*c).into())),
             MontConstant(..) => (),
             Input(..) => (),
             Op(..) => (),

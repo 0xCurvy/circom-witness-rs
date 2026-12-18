@@ -3,13 +3,12 @@
 //! Function calls.
 
 use circom_compiler::intermediate_representation::ir_interface::{CallBucket, ReturnType};
-use curvy_signet_builder::graph::GraphField;
 use eyre::{bail, eyre, Result, WrapErr};
 use smallvec::smallvec;
 
 use super::{Executor, Flow, Frame, Value};
 
-impl<F: GraphField> Executor<'_, F> {
+impl Executor<'_> {
     /// Executes a call. An intermediate call returns its value; a final call stores it.
     pub(super) fn call(&mut self, call: &CallBucket, frame: &mut Frame) -> Result<Option<Value>> {
         let mut arguments = Vec::new();

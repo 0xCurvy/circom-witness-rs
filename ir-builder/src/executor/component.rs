@@ -5,7 +5,6 @@
 use circom_compiler::intermediate_representation::ir_interface::{
     AddressType, CreateCmpBucket, InputInformation, Instruction, StatusInput,
 };
-use curvy_signet_builder::graph::GraphField;
 use eyre::{bail, eyre, Result, WrapErr};
 
 use super::{Executor, Flow, Frame};
@@ -29,7 +28,7 @@ pub(super) struct Component {
     pub ran: bool,
 }
 
-impl<F: GraphField> Executor<'_, F> {
+impl Executor<'_> {
     pub(super) fn run_template(&mut self, id: usize) -> Result<()> {
         let circuit = self.circuit;
         let component = self.component_mut(id)?;
