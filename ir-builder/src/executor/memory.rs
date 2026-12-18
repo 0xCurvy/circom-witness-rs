@@ -5,6 +5,7 @@
 use circom_compiler::intermediate_representation::ir_interface::{
     AccessType, AddressType, LocationRule, SizeOption,
 };
+use curvy_signet_builder::graph::GraphField;
 use eyre::{bail, eyre, Result};
 
 use super::{checked_offset, Executor, Frame, Nodes};
@@ -26,7 +27,7 @@ impl Place {
     }
 }
 
-impl Executor<'_> {
+impl<F: GraphField> Executor<'_, F> {
     pub(super) fn place(
         &mut self,
         address_type: &AddressType,

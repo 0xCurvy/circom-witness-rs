@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use circom_compiler::intermediate_representation::ir_interface::{
     BranchBucket, Instruction, InstructionList,
 };
-use curvy_signet_builder::graph::Operation;
+use curvy_signet_builder::graph::{GraphField, Operation};
 use eyre::{bail, Result};
 use ruint::aliases::U256;
 
@@ -23,7 +23,7 @@ struct Side {
     inputs: Vec<InputWrite>,
 }
 
-impl Executor<'_> {
+impl<F: GraphField> Executor<'_, F> {
     pub(super) fn branch(&mut self, branch: &BranchBucket, frame: &mut Frame) -> Result<Flow> {
         let condition = self.scalar(&branch.cond, frame)?;
         if let Some(value) = self.graph.known(condition) {

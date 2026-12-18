@@ -8,8 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use curvy_signet_builder::graph::{Node, Operation};
-use curvy_signet_builder::M;
+use curvy_signet_builder::graph::{modulus, GraphField, Node, Operation};
 use eyre::{bail, Result};
 use ruint::aliases::U256;
 
@@ -42,16 +41,16 @@ impl Hasher for LimbHasher {
 
 pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<LimbHasher>>;
 
-/// The graph being built. Constants are interned, so a value known at build time has
-/// exactly one node.
-pub(crate) struct NodeBuilder {
-    pub nodes: Vec<Node>,
+/// The graph being built over the field `F`. Constants are interned, so a value
+/// known at build time has exactly one node.
+pub(crate) struct NodeBuilder<F> {
+    pub nodes: Vec<Node<F>>,
     constants: FastMap<U256, usize>,
     pub zero: usize,
     pub one: usize,
 }
 
-impl NodeBuilder {
+impl<F: GraphField> NodeBuilder<F> {
     pub fn new() -> Self {
         let mut builder = Self {
             nodes: Vec::new(),
@@ -64,7 +63,7 @@ impl NodeBuilder {
         builder
     }
 
-    pub fn push(&mut self, node: Node) -> usize {
+    pub fn push(&mut self, node: Node<F>) -> usize {
         self.nodes.push(node);
         self.nodes.len() - 1
     }
@@ -95,7 +94,7 @@ impl NodeBuilder {
             {
                 bail!("division by zero in an expression known at build time");
             }
-            return Ok(self.constant(op.eval(left, right)));
+            return Ok(self.constant(op.eval_in::<F>(left, right)));
         }
         Ok(self.push(Node::Op(op, a, b)))
     }
@@ -150,19 +149,21 @@ impl NodeBuilder {
         }
     }
 
-    /// circom's `a << b` (`left`) or `a >> b`. An amount below 254 shifts as written,
-    /// an amount within 254 of p (a negative amount) shifts the other way by p - b,
+    /// circom's `a << b` (`left`) or `a >> b`. With `width` the bit length of p (254
+    /// for bn128, 255 for bls12381), an amount below `width` shifts as written, an
+    /// amount within `width` of p (a negative amount) shifts the other way by p - b,
     /// and any other amount gives 0. The graph's own shifts take amounts below 256,
-    /// so they only ever see an amount below 254.
+    /// so they only ever see an amount below `width`.
     pub fn shift(&mut self, left: bool, a: usize, b: usize) -> Result<usize> {
         let (forward, backward) = if left {
             (Operation::Shl, Operation::Shr)
         } else {
             (Operation::Shr, Operation::Shl)
         };
-        let width = U256::from(FIELD_BITS);
+        let m = modulus::<F>();
+        let width = U256::from(F::MODULUS_BIT_SIZE);
         if let Some(amount) = self.known(b) {
-            let negated = (M - amount) % M;
+            let negated = (m - amount) % m;
             return if amount < width {
                 self.raw_op(forward, a, b)
             } else if negated < width {
@@ -174,8 +175,9 @@ impl NodeBuilder {
         }
         // circom's comparisons read an element above p/2 as negative.
         let zero = self.zero;
+        let below_p = m - width;
         let width = self.constant(width);
-        let minus_width = self.constant(M - U256::from(FIELD_BITS));
+        let minus_width = self.constant(below_p);
         let not_negative = self.raw_op(Operation::Geq, b, zero)?;
         let short = self.raw_op(Operation::Lt, b, width)?;
         let forward_taken = self.raw_op(Operation::Land, not_negative, short)?;
@@ -217,22 +219,20 @@ impl NodeBuilder {
     }
 }
 
-/// Bits of a canonical bn128 element, `qbits` in circom's field code.
-const FIELD_BITS: u64 = 254;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use curvy_signet_builder::fields::{Bls12381, Bn128};
     use curvy_signet_builder::graph::evaluate;
 
     /// Evaluates `build(builder, a, b)` with `a` and `b` as graph inputs, or `None`
     /// when witness generation fails.
-    fn run(
-        build: impl Fn(&mut NodeBuilder, usize, usize) -> Result<usize>,
+    fn run<F: GraphField>(
+        build: impl Fn(&mut NodeBuilder<F>, usize, usize) -> Result<usize>,
         a: U256,
         b: U256,
     ) -> Option<U256> {
-        let mut builder = NodeBuilder::new();
+        let mut builder = NodeBuilder::<F>::new();
         let (x, y) = (builder.push(Node::Input(0)), builder.push(Node::Input(1)));
         let out = build(&mut builder, x, y).unwrap();
         evaluate(&builder.nodes, &[a, b], &[out])
@@ -241,23 +241,27 @@ mod tests {
     }
 
     /// Folds `build` with both operands known.
-    fn fold(
-        build: impl Fn(&mut NodeBuilder, usize, usize) -> Result<usize>,
+    fn fold<F: GraphField>(
+        build: impl Fn(&mut NodeBuilder<F>, usize, usize) -> Result<usize>,
         a: U256,
         b: U256,
     ) -> U256 {
-        let mut builder = NodeBuilder::new();
+        let mut builder = NodeBuilder::<F>::new();
         let (x, y) = (builder.constant(a), builder.constant(b));
         let out = build(&mut builder, x, y).unwrap();
         builder.known(out).expect("folded")
     }
 
-    /// circom's runtime shift (`Fr_shl` / `Fr_shr` in its field code).
-    fn circom_shift(left: bool, a: U256, b: U256) -> U256 {
-        let mask = (U256::from(1) << 254) - U256::from(1);
-        let shl = |s: usize| ((a << s) & mask) % M;
+    /// circom's runtime shift (`Fr_shl` / `Fr_shr` in its field code), whose valid
+    /// amounts are below the modulus's bit length and whose left shift keeps that
+    /// many bits.
+    fn circom_shift<F: GraphField>(left: bool, a: U256, b: U256) -> U256 {
+        let m = modulus::<F>();
+        let bits = F::MODULUS_BIT_SIZE as usize;
+        let mask = (U256::from(1) << bits) - U256::from(1);
+        let shl = |s: usize| ((a << s) & mask) % m;
         let shr = |s: usize| a >> s;
-        let width = U256::from(254);
+        let width = U256::from(bits);
         if b < width {
             let s = b.as_limbs()[0] as usize;
             if left {
@@ -265,8 +269,8 @@ mod tests {
             } else {
                 shr(s)
             }
-        } else if M - b < width {
-            let s = (M - b).as_limbs()[0] as usize;
+        } else if m - b < width {
+            let s = (m - b).as_limbs()[0] as usize;
             if left {
                 shr(s)
             } else {
@@ -277,34 +281,37 @@ mod tests {
         }
     }
 
-    fn edge_values() -> Vec<U256> {
+    fn edge_values<F: GraphField>() -> Vec<U256> {
+        let m = modulus::<F>();
         let mut values: Vec<U256> = (0..260u64).map(U256::from).collect();
-        values.extend((1..260u64).map(|k| M - U256::from(k)));
-        let half = M >> 1;
+        values.extend((1..260u64).map(|k| m - U256::from(k)));
+        let half = m >> 1;
         values.extend([
             half - U256::from(1),
             half,
             half + U256::from(1),
             half + U256::from(2),
         ]);
-        values.push(M - U256::from(1) - (U256::from(1) << 200));
+        values.push(m - U256::from(1) - (U256::from(1) << 200));
         values
     }
 
-    #[test]
-    fn shifts_follow_circom_for_every_amount() {
+    fn shifts_follow_circom<F: GraphField>() {
+        let m = modulus::<F>();
         let operands = [
             U256::ZERO,
             U256::from(1),
             U256::from(0xdead_beefu64),
-            M - U256::from(1),
+            m - U256::from(1),
             (U256::from(1) << 253) + U256::from(12345),
+            (U256::from(1) << 254) - U256::from(1),
         ];
         for left in [true, false] {
-            let build = |builder: &mut NodeBuilder, a, b| builder.shift(left, a, b);
+            let build = |builder: &mut NodeBuilder<F>, a, b| builder.shift(left, a, b);
             for &a in &operands {
-                for b in edge_values() {
-                    let expected = circom_shift(left, a, b);
+                let a = a % m;
+                for b in edge_values::<F>() {
+                    let expected = circom_shift::<F>(left, a, b);
                     assert_eq!(run(build, a, b), Some(expected), "left={left} a={a} b={b}");
                     assert_eq!(
                         fold(build, a, b),
@@ -317,14 +324,25 @@ mod tests {
     }
 
     #[test]
-    fn division_by_zero_is_zero() {
-        let div = |builder: &mut NodeBuilder, a, b| builder.div(a, b);
+    fn shifts_follow_circom_for_every_amount() {
+        shifts_follow_circom::<Bn128>();
+        shifts_follow_circom::<Bls12381>();
+    }
+
+    fn division_by_zero<F: GraphField>() {
+        let div = |builder: &mut NodeBuilder<F>, a, b| builder.div(a, b);
         assert_eq!(run(div, U256::from(5), U256::ZERO), Some(U256::ZERO));
         assert_eq!(fold(div, U256::from(5), U256::ZERO), U256::ZERO);
         let six = U256::from(6);
         let quotient = run(div, U256::from(5), six).unwrap();
-        assert_eq!(quotient.mul_mod(six, M), U256::from(5));
+        assert_eq!(quotient.mul_mod(six, modulus::<F>()), U256::from(5));
         assert_eq!(fold(div, U256::from(5), six), quotient);
+    }
+
+    #[test]
+    fn division_by_zero_is_zero() {
+        division_by_zero::<Bn128>();
+        division_by_zero::<Bls12381>();
     }
 
     #[test]
@@ -333,7 +351,7 @@ mod tests {
             for known in [U256::ZERO, U256::from(1), U256::from(7)] {
                 for input in [U256::ZERO, U256::from(3)] {
                     let expected = op.eval(known, input);
-                    let mut builder = NodeBuilder::new();
+                    let mut builder = NodeBuilder::<Bn128>::new();
                     let x = builder.push(Node::Input(0));
                     let k = builder.constant(known);
                     for (a, b) in [(x, k), (k, x)] {
@@ -348,7 +366,7 @@ mod tests {
 
     #[test]
     fn fail_where_fails_only_on_the_guarded_path() {
-        let fail = |builder: &mut NodeBuilder, guard, _| builder.fail_where(guard);
+        let fail = |builder: &mut NodeBuilder<Bn128>, guard, _| builder.fail_where(guard);
         assert_eq!(run(fail, U256::ZERO, U256::ZERO), Some(U256::ZERO));
         assert_eq!(run(fail, U256::from(1), U256::ZERO), None);
     }

@@ -17,7 +17,8 @@ mod stmt;
 use circom_code_producers::c_elements::CProducer;
 use circom_compiler::circuit_design::function::FunctionCodeInfo;
 use circom_compiler::compiler_interface::Circuit;
-use curvy_signet_builder::graph::Node;
+use curvy_signet_builder::graph::{modulus, GraphField, Node};
+use curvy_signet_builder::Prime;
 use eyre::{bail, eyre, Result, WrapErr};
 use smallvec::SmallVec;
 
@@ -33,13 +34,17 @@ type Nodes = SmallVec<[usize; 1]>;
 const EXECUTOR_STACK_BYTES: usize = 1 << 30;
 
 /// Runs the executor on a thread with room for deeply nested templates and functions,
-/// returning the graph's nodes and the node of each witness signal.
-pub(crate) fn execute(circuit: &Circuit) -> Result<(Vec<Node>, Vec<usize>)> {
+/// returning the graph's nodes over `F` and the node of each witness signal. The
+/// circuit must have been compiled for `prime`, the prime of `F`.
+pub(crate) fn execute<F: GraphField>(
+    circuit: &Circuit,
+    prime: Prime,
+) -> Result<(Vec<Node<F>>, Vec<usize>)> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("circom-ir-executor".to_owned())
             .stack_size(EXECUTOR_STACK_BYTES)
-            .spawn_scoped(scope, || Executor::new(circuit)?.run())
+            .spawn_scoped(scope, || Executor::<F>::new(circuit, prime)?.run())
             .wrap_err("could not start the executor thread")?
             .join()
             .map_err(|_| eyre!("the executor panicked"))?
@@ -84,9 +89,9 @@ impl Value {
     }
 }
 
-struct Executor<'a> {
+struct Executor<'a, F> {
     circuit: &'a Circuit,
-    graph: NodeBuilder,
+    graph: NodeBuilder<F>,
     /// Node for each entry of circom's constant table.
     field_constants: Vec<usize>,
     /// Functions by header, the symbol a call names.
@@ -103,20 +108,24 @@ struct Executor<'a> {
     guard: Option<usize>,
 }
 
-impl<'a> Executor<'a> {
-    fn new(circuit: &'a Circuit) -> Result<Self> {
+impl<'a, F: GraphField> Executor<'a, F> {
+    fn new(circuit: &'a Circuit, prime: Prime) -> Result<Self> {
         let producer = &circuit.c_producer;
-        if producer.prime_str != "bn128" {
+        if producer.prime_str != prime.circom_name() {
             bail!(
-                "only the bn128 field is supported, not {}",
-                producer.prime_str
+                "the circuit was compiled for {}, not {}",
+                producer.prime_str,
+                prime.circom_name()
             );
         }
+        debug_assert_eq!(prime.modulus(), modulus::<F>());
         let mut graph = NodeBuilder::new();
         let field_constants = producer
             .get_field_constant_list()
             .iter()
-            .map(|value| parse_field_constant(value).map(|value| graph.constant(value)))
+            .map(|value| {
+                parse_field_constant(value, modulus::<F>()).map(|value| graph.constant(value))
+            })
             .collect::<Result<_>>()?;
         let functions = circuit
             .functions
@@ -151,7 +160,7 @@ impl<'a> Executor<'a> {
         Ok(executor)
     }
 
-    fn run(mut self) -> Result<(Vec<Node>, Vec<usize>)> {
+    fn run(mut self) -> Result<(Vec<Node<F>>, Vec<usize>)> {
         let circuit = self.circuit;
         let producer: &CProducer = &circuit.c_producer;
         let main = circuit

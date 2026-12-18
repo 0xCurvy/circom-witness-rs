@@ -6,13 +6,16 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use curvy_signet_ir_builder::files::{same_file, ScratchFile};
-use curvy_signet_ir_builder::{build_graph, BuildOptions};
+use curvy_signet_ir_builder::{build_graph, BuildOptions, Prime};
 use eyre::{bail, Result, WrapErr};
 
 pub const USAGE: &str = "\
 usage: curvy-signet-ir-builder [options] <circuit.circom>
 
   -o, --output <graph.bin>        where to write the graph (required)
+  -p, --prime <name>              the prime to compile for, as circom --prime: bn128
+                                  (the default) or bls12381; the graph is over its
+                                  field
   -l, --include <dir>             search <dir> for includes, as circom -l (repeatable)
       --r1cs <circuit.r1cs>       keep the R1CS of this compilation
       --expect-r1cs <key.r1cs>    write the graph only if this compilation describes
@@ -26,6 +29,7 @@ usage: curvy-signet-ir-builder [options] <circuit.circom>
 pub struct Args {
     pub circuit: PathBuf,
     pub output: PathBuf,
+    pub prime: Prime,
     pub include_paths: Vec<PathBuf>,
     pub r1cs: Option<PathBuf>,
     pub expected_r1cs: Option<PathBuf>,
@@ -48,6 +52,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     let mut include_paths = Vec::new();
     let mut r1cs = None;
     let mut expected_r1cs = None;
+    let mut prime = None;
     let mut timings = false;
     let mut options_ended = false;
     while let Some(argument) = arguments.next() {
@@ -74,6 +79,15 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
         };
         match text.as_str() {
             "-o" | "--output" => single(&mut output, value()?)?,
+            "-p" | "--prime" => {
+                let name = value()?;
+                let name = name.to_string_lossy();
+                let chosen = Prime::from_circom_name(&name)
+                    .ok_or_else(|| format!("unsupported prime {name}: use bn128 or bls12381"))?;
+                if prime.replace(chosen).is_some() {
+                    return Err(format!("{text} is given twice"));
+                }
+            }
             "-l" | "--include" => include_paths.push(value()?),
             "--r1cs" => single(&mut r1cs, value()?)?,
             "--expect-r1cs" => single(&mut expected_r1cs, value()?)?,
@@ -87,6 +101,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, S
     Ok(Command::Build(Args {
         circuit: circuit.ok_or("no circuit given")?,
         output: output.ok_or("no output given: pass -o <graph.bin>")?,
+        prime: prime.unwrap_or_default(),
         include_paths,
         r1cs,
         expected_r1cs,
@@ -135,7 +150,7 @@ pub fn run(args: Args) -> Result<()> {
         Some(partial)
     };
 
-    let mut options = BuildOptions::new();
+    let mut options = BuildOptions::new().prime(args.prime);
     options.include_paths = args.include_paths;
     options.r1cs_path = args.r1cs;
     options.expected_r1cs = args.expected_r1cs.clone();
@@ -154,9 +169,10 @@ pub fn run(args: Args) -> Result<()> {
         partial.persist(&args.output)?;
     }
     eprintln!(
-        "{}: {} nodes, {} witness signals, {} bytes in {:.1?}",
+        "{}: {} nodes over {}, {} witness signals, {} bytes in {:.1?}",
         args.output.display(),
-        graph.nodes.len(),
+        graph.node_count,
+        graph.prime.circom_name(),
         graph.signals.len(),
         bytes.len(),
         started.elapsed()
@@ -194,12 +210,15 @@ mod tests {
             "--expect-r1cs",
             "k.r1cs",
             "--timings",
+            "--prime",
+            "bls12381",
         ]);
         assert_eq!(
             command,
             Ok(Command::Build(Args {
                 circuit: "c.circom".into(),
                 output: "g.bin".into(),
+                prime: Prime::Bls12381,
                 include_paths: vec!["a".into(), "b".into()],
                 r1cs: Some("c.r1cs".into()),
                 expected_r1cs: Some("k.r1cs".into()),
@@ -236,6 +255,28 @@ mod tests {
         );
         refused(&["c.circom", "d.circom", "-o", "g"], "only one circuit");
         refused(&["c.circom", "-o"], "-o needs a value");
+        refused(
+            &["c.circom", "-o", "g", "--prime", "goldilocks"],
+            "unsupported prime goldilocks",
+        );
+        refused(
+            &["c.circom", "-o", "g", "-p", "bn128", "--prime", "bn128"],
+            "--prime is given twice",
+        );
+        refused(&["c.circom", "-o", "g", "--prime"], "--prime needs a value");
+    }
+
+    #[test]
+    fn the_prime_defaults_to_bn128() {
+        let Ok(Command::Build(args)) = parse_strs(&["c.circom", "-o", "g.bin"]) else {
+            panic!("did not parse");
+        };
+        assert_eq!(args.prime, Prime::Bn128);
+        let Ok(Command::Build(args)) = parse_strs(&["c.circom", "-o", "g.bin", "-p", "bn128"])
+        else {
+            panic!("did not parse");
+        };
+        assert_eq!(args.prime, Prime::Bn128);
     }
 
     #[test]
